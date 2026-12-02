@@ -157,6 +157,13 @@ def delete_crop(relative: Optional[str]) -> bool:
         return False
 
 
+def _plain_bbox(bbox: Any) -> Any:
+    """Bbox dict with builtin numbers so json.dumps never sees numpy scalars."""
+    if not isinstance(bbox, dict):
+        return bbox
+    return {k: (v.item() if isinstance(v, np.generic) else v) for k, v in bbox.items()}
+
+
 def _observation_rel(kind: str, when: datetime, row_id: str) -> str:
     return f"observations/{kind}/{when.strftime('%Y-%m-%d')}/{row_id}.jpg"
 
@@ -343,6 +350,8 @@ class VehicleEvidence:
     rank_score: Optional[float] = None
     # Verdicts of registered extra signals (e.g. a plate reader), by name.
     signals: Dict[str, str] = field(default_factory=dict)
+    # Distinguishing traits (light bar, front plate): agree | contradict | none.
+    traits_status: str = "none"
 
     def as_log(self) -> dict:
         return {
@@ -351,6 +360,7 @@ class VehicleEvidence:
             "parked_score": None if self.parked_score is None else round(self.parked_score, 4),
             "color": self.color_status,
             "description": self.description_status,
+            "traits": self.traits_status,
             "accepted": self.accepted,
             "signal": self.signal,
             "reason": self.reason,
@@ -442,6 +452,7 @@ def evaluate_vehicle_candidates(
     gallery: Dict[str, GalleryEntry],
     thresholds: Optional[MatchThresholds] = None,
     extra_signals: Optional[Sequence[VehicleSignal]] = None,
+    identification: Any = None,
 ) -> List[VehicleEvidence]:
     """Score each named vehicle against the event's evidence.
 
@@ -452,13 +463,18 @@ def evaluate_vehicle_candidates(
     The rule, per saved vehicle:
 
     1. Veto when the description contradicts it (other make/model/colour).
-    2. Veto when the crop colour conflicts with its colour (red vs black).
+    2. Veto when the crop colour conflicts with its colour (red vs black),
+       but only when an enrolled gallery is present. Without a gallery the
+       #679 description rule is the verifier; a bad crop colour reading
+       (e.g. headlights read as blue on a red car) must not block it.
        At night the colour is unknown and never vetoes.
     3. With an enrolled gallery and at least one detected vehicle crop:
        * crop score >= support and description shows its make
                                                   -> link ("crop+description")
        * crop score >= strong and colour agrees  -> link ("crop+color")
        * otherwise no link: the detected vehicle does not look like it.
+       A colour conflict still vetoes here even when the description agrees
+       (a black crop is not the enrolled red Tesla).
     4. Without a gallery, or with no vehicle crop at all (detector miss or
        model missing): the #679 rule, description shows its make
        -> link ("description").
@@ -473,8 +489,15 @@ def evaluate_vehicle_candidates(
     more evidence, e.g. a plate reader: a ``contradict`` vetoes right after
     the description veto; an ``agree`` links at the signal's tier once the
     built-in vetoes have passed. None are registered by default.
+
+    ``identification`` (the AI's structured fields) supplies the make/model
+    when the description text names none (#755).
     """
-    from app.services.entity_alert_service import vehicle_description_signal, vehicle_label_agrees
+    from app.services.entity_alert_service import (
+        vehicle_description_signal,
+        vehicle_label_agrees,
+        vehicle_traits_signal,
+    )
 
     t = thresholds or MatchThresholds.from_env()
     present = [v for v in vehicles or [] if v is not None]
@@ -510,7 +533,7 @@ def evaluate_vehicle_candidates(
             color_status = color_agreement(best_obs.color, expected_color)
         else:
             color_status = _color_status_for(expected_color, [v.color for v in observed])
-        desc = vehicle_description_signal(description, ident)
+        desc = vehicle_description_signal(description, ident, identification)
         ev = VehicleEvidence(
             entity_id=ident.entity_id,
             name=ident.name,
@@ -519,6 +542,7 @@ def evaluate_vehicle_candidates(
             color_status=color_status,
             description_status=desc,
             parked_score=parked_score,
+            traits_status=vehicle_traits_signal(ident, identification),
         )
         verdicts = {sig.name: (sig, _run_signal(sig, ident, present, description)) for sig in extras}
         ev.signals = {name: v.status for name, (_, v) in verdicts.items()}
@@ -532,6 +556,11 @@ def evaluate_vehicle_candidates(
             ev.reason = "description_contradicts"
         elif contradicting:
             ev.reason = f"{contradicting[0]}_contradicts"
+        elif ev.traits_status == "contradict":
+            # A visible distinguishing feature disagrees (e.g. a front plate
+            # on a saved vehicle that has none) and nothing else about the
+            # traits agrees: this is not that vehicle.
+            ev.reason = "traits_contradict"
         elif (
             parked_score is not None
             and parked_score >= t.vehicle_support
@@ -540,7 +569,10 @@ def evaluate_vehicle_candidates(
             # It is parked in view, and nothing moving looks like it: the
             # event is about something else, even if the description names it.
             ev.reason = "parked_in_view"
-        elif color_status == "conflict":
+        elif color_status == "conflict" and has_gallery:
+            # Colour veto needs an enrolled gallery. Without one, fall through
+            # to the description rule: crop colour alone is too noisy (Driveway
+            # headlights often read a red Tesla as blue) to block a make match.
             ev.reason = "color_conflict"
         elif agreeing:
             sig, verdict = agreeing[0]
@@ -550,9 +582,18 @@ def evaluate_vehicle_candidates(
                 ev.accepted, ev.signal = True, "crop+description"
             elif crop_score is not None and crop_score >= t.vehicle_strong and color_status == "agree":
                 ev.accepted, ev.signal = True, "crop+color"
+            elif (
+                crop_score is not None
+                and crop_score >= t.vehicle_support
+                and color_status == "agree"
+                and ev.traits_status == "agree"
+            ):
+                # Modest support: matching traits let a supported (not strong)
+                # crop with the right colour link at the crop+color tier.
+                ev.accepted, ev.signal = True, "crop+color"
             else:
                 ev.reason = "crop_disagrees"
-        elif desc == "agree" and vehicle_label_agrees(description or "", ident):
+        elif desc == "agree" and vehicle_label_agrees(description or "", ident, identification):
             # Description only: the #679 rule exactly (stricter than "agree").
             ev.accepted, ev.signal = True, "description"
         else:
@@ -582,6 +623,11 @@ def pick_vehicle(
     top = accepted[0]
     if top.signal == "description":
         tied = [e for e in accepted if e.signal == "description"]
+        if len(tied) > 1:
+            # Matching distinguishing traits break a description-only tie.
+            backed = [e for e in tied if e.traits_status == "agree"]
+            if len(backed) == 1:
+                return backed[0], []
         return (top, []) if len(tied) == 1 else (None, tied)
     same_tier = [e for e in accepted[1:] if e.tier == top.tier]
     if same_tier and (top.rank_score or 0.0) - (same_tier[0].rank_score or 0.0) < t.vehicle_margin:
@@ -787,7 +833,7 @@ class EntityGalleryService:
                         id=row_id,
                         event_id=event_id,
                         embedding=json.dumps([round(float(x), 6) for x in obs.embedding]),
-                        bounding_box=json.dumps(obs.bbox),
+                        bounding_box=json.dumps(_plain_bbox(obs.bbox)),
                         confidence=float(obs.score),
                         model_version=obs.model_version,
                         crop_path=rel,
@@ -807,7 +853,7 @@ class EntityGalleryService:
                         id=row_id,
                         event_id=event_id,
                         embedding=json.dumps([round(float(x), 6) for x in obs.embedding]),
-                        bounding_box=json.dumps(obs.bbox),
+                        bounding_box=json.dumps(_plain_bbox(obs.bbox)),
                         confidence=float(obs.score),
                         vehicle_type=obs.vehicle_type,
                         model_version=obs.model_version,

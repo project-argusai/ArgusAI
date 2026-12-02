@@ -85,7 +85,133 @@ def visible_vehicle_details(description: str) -> Tuple[Optional[str], Optional[s
     return color, make, model
 
 
-def vehicle_label_agrees(description: str, entity) -> bool:
+# Distinguishing vehicle traits (#755). A saved vehicle may carry
+# ``entity_metadata["distinguishing_traits"]`` = {"front_light_bar": bool,
+# "front_plate": bool}; identification reports what the frames show as
+# ``front_light_bar`` / ``front_plate_present`` ("yes"/"no", absent = unknown).
+VEHICLE_TRAIT_KEYS = {"front_light_bar": "front_light_bar", "front_plate": "front_plate_present"}
+# Night lighting signature: stored as
+# ``distinguishing_traits["night_lighting_signature"]`` (one of
+# identification.HEADLIGHT_PATTERNS) and compared with the reported
+# ``headlight_pattern``. Behind NIGHT_VEHICLE_LIGHTING_MATCH_ENABLED.
+NIGHT_LIGHTING_KEY = "night_lighting_signature"
+_PATTERN_TO_LIGHT_BAR = {"full_width_light_bar": "yes", "split_headlights": "no", "round_headlights": "no"}
+
+
+def _lighting_match_enabled() -> bool:
+    try:
+        from app.core.config import settings
+
+        return bool(getattr(settings, "NIGHT_VEHICLE_LIGHTING_MATCH_ENABLED", True))
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def entity_vehicle_traits(entity) -> Dict[str, Any]:
+    """Stored distinguishing traits of a saved vehicle; {} when none are set."""
+    from app.services.identification import HEADLIGHT_PATTERNS
+
+    raw = getattr(entity, "vehicle_traits", None)
+    if raw is None:
+        meta = getattr(entity, "entity_metadata", None)
+        if isinstance(meta, str) and meta:
+            try:
+                meta = json.loads(meta)
+            except (TypeError, ValueError):
+                meta = None
+        raw = meta.get("distinguishing_traits") if isinstance(meta, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    traits: Dict[str, Any] = {
+        k: v for k, v in raw.items() if k in VEHICLE_TRAIT_KEYS and isinstance(v, bool)
+    }
+    signature = raw.get(NIGHT_LIGHTING_KEY)
+    if isinstance(signature, str) and signature.strip().lower() in HEADLIGHT_PATTERNS:
+        traits[NIGHT_LIGHTING_KEY] = signature.strip().lower()
+    return traits
+
+
+def vehicle_traits_signal(entity, identification: Any = None) -> str:
+    """'agree', 'contradict' or 'none' for a saved vehicle's distinguishing traits.
+
+    Soft evidence only: unknown on either side is neutral. 'contradict' when
+    a reported trait differs from a stored one and none match; 'agree' when
+    at least one matches and none differ; mixed readings count as 'none'.
+
+    With lighting matching on, a reported ``headlight_pattern`` is compared
+    with a stored ``night_lighting_signature``; when the vehicle has no
+    signature it stands in for an unreported ``front_light_bar`` (a full-width
+    light bar supports a vehicle saved with one). Each reading counts once,
+    so lighting is modest evidence next to make and model.
+    """
+    traits = entity_vehicle_traits(entity)
+    if not traits or not isinstance(identification, dict):
+        return "none"
+    lighting = _lighting_match_enabled()
+    pattern = identification.get("headlight_pattern") if lighting else None
+    matches = conflicts = 0
+    for stored_key, ident_key in VEHICLE_TRAIT_KEYS.items():
+        if stored_key not in traits:
+            continue
+        seen = identification.get(ident_key)
+        if (
+            seen not in ("yes", "no")
+            and stored_key == "front_light_bar"
+            and pattern
+            and NIGHT_LIGHTING_KEY not in traits
+        ):
+            seen = _PATTERN_TO_LIGHT_BAR.get(pattern)
+        if seen not in ("yes", "no"):
+            continue
+        if (seen == "yes") == traits[stored_key]:
+            matches += 1
+        else:
+            conflicts += 1
+    if pattern and NIGHT_LIGHTING_KEY in traits:
+        if pattern == traits[NIGHT_LIGHTING_KEY]:
+            matches += 1
+        else:
+            conflicts += 1
+    if conflicts and not matches:
+        return "contradict"
+    if matches and not conflicts:
+        return "agree"
+    return "none"
+
+
+def identified_vehicle_text(description: Optional[str], identification: Any = None) -> str:
+    """The description, plus the make/model from structured identification.
+
+    Local models often describe "a red sedan" yet fill ``vehicle_make`` in the
+    identification JSON (#755). When the description names no make, the
+    identified make (and model) is appended as a short sentence so the #679
+    description rules can use it. A description that already names a make is
+    returned unchanged: the free text wins over the structured field.
+    """
+    text = description or ""
+    if not isinstance(identification, dict):
+        return text
+    make = identification.get("vehicle_make")
+    if not isinstance(make, str) or not make.strip():
+        return text
+    make = make.strip().lower()
+    if make in {"unknown", "cannot_tell", "none", "n/a"}:
+        return text
+    if _earliest_vocab(make, VEHICLE_MAKES, _MAKE_ALIASES) is None:
+        return text
+    if _earliest_vocab(text, VEHICLE_MAKES, _MAKE_ALIASES) is not None:
+        return text
+    words = [make]
+    model = identification.get("vehicle_model")
+    if isinstance(model, str) and model.strip() and model.strip().lower() not in {
+        "unknown", "cannot_tell", "none", "n/a"
+    }:
+        words.append(model.strip().lower())
+    sentence = f"The vehicle is a {' '.join(words)}."
+    return f"{text.rstrip()} {sentence}".strip()
+
+
+def vehicle_label_agrees(description: str, entity, identification: Any = None) -> bool:
     """Whether a stored vehicle name can be shown for this description.
 
     The name is a hint. A make or model written into the name (or stored on
@@ -97,6 +223,9 @@ def vehicle_label_agrees(description: str, entity) -> bool:
     name = name.strip()
     if not name:
         return False
+    if vehicle_traits_signal(entity, identification) == "contradict":
+        return False
+    description = identified_vehicle_text(description, identification)
     visible_color, visible_make, visible_model = visible_vehicle_details(description or "")
     label_make = _earliest_vocab(name, VEHICLE_MAKES, _MAKE_ALIASES)
     label_model = _earliest_vocab(name, VEHICLE_MODELS, {})
@@ -122,6 +251,10 @@ def vehicle_label_agrees(description: str, entity) -> bool:
         return False
     if visible_model and expected_models and visible_model not in expected_models:
         return False
+    from app.services.night_vision import identification_is_colorless
+
+    if identification_is_colorless(identification):
+        visible_color = None  # IR / grayscale: colour is not evidence
     if visible_color and stored_color and visible_color != stored_color:
         return False
     if expected_makes and visible_make not in expected_makes:
@@ -139,7 +272,7 @@ def _all_vocab(text: str, vocab: List[str], aliases: Dict[str, str]) -> set:
     }
 
 
-def vehicle_description_signal(description: Optional[str], entity) -> str:
+def vehicle_description_signal(description: Optional[str], entity, identification: Any = None) -> str:
     """How a description bears on a saved vehicle: 'agree', 'contradict' or 'none'.
 
     Unlike ``vehicle_label_agrees`` (one make/colour, the earliest named),
@@ -156,7 +289,7 @@ def vehicle_description_signal(description: Optional[str], entity) -> str:
     """
     from app.services.vehicle_color import color_agreement, normalize_color_name
 
-    text = description or ""
+    text = identified_vehicle_text(description, identification)
     if not text.strip():
         return "none"
     name = entity.name if isinstance(getattr(entity, "name", None), str) else ""
@@ -180,6 +313,10 @@ def vehicle_description_signal(description: Optional[str], entity) -> str:
         return "contradict"
     if models_seen and expected_models and not (models_seen & expected_models):
         return "contradict"
+    from app.services.night_vision import identification_is_colorless
+
+    if identification_is_colorless(identification):
+        colors_seen = set()  # IR / grayscale: colour is not evidence
     if colors_seen and stored_color and all(
         color_agreement(c, stored_color) == "conflict" for c in colors_seen
     ):
@@ -209,7 +346,7 @@ def suppress_inconsistent_vehicle_identity(
         name = getattr(entity, "name", None)
         if not isinstance(name, str) or token.lower() != name.strip().lower():
             continue
-        if not vehicle_label_agrees(description, entity):
+        if not vehicle_label_agrees(description, entity, identification):
             identification["identity"] = "cannot_tell"
         return
 
@@ -329,7 +466,8 @@ class EntityAlertService:
     def enrich_description(
         self,
         original_description: str,
-        matched_entities: List[RecognizedEntity]
+        matched_entities: List[RecognizedEntity],
+        identification: Any = None,
     ) -> str:
         """
         Enrich event description with entity names.
@@ -362,7 +500,7 @@ class EntityAlertService:
         named_vehicles = [
             e for e in named_entities
             if getattr(e, "entity_type", None) == "vehicle"
-            and vehicle_label_agrees(original_description, e)
+            and vehicle_label_agrees(original_description, e, identification)
         ]
         # Fall back to the old "all named entities" list when type is missing
         # (some callers/tests only set .name). A vehicle the description

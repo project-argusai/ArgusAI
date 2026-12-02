@@ -62,8 +62,50 @@ class ProtectAIPipeline:
         """
         Submit a Protect snapshot (and optional clip) to the AI pipeline.
 
-        Implements the full fallback chain and tracking.
+        Implements the full fallback chain and tracking. When a usable local
+        answer was escalated to the cloud (vehicle with no make, #755) and the
+        cloud chain does not succeed, the local answer is kept.
         """
+        escalation: dict = {}
+        result = await self._submit_snapshot(
+            snapshot_result,
+            camera,
+            event_type,
+            is_doorbell_ring=is_doorbell_ring,
+            clip_path=clip_path,
+            detection=detection,
+            clip_plan=clip_plan,
+            escalation=escalation,
+        )
+        local_result = escalation.get("local_result")
+        if local_result is None:
+            return result
+        if result is not None and result.success:
+            _carry_frame_condition(local_result, result)
+            return result
+        logger.info(
+            "Vehicle make escalation got no cloud answer; keeping the local description",
+            extra={"event_type": "local_primary_vehicle_make_escalation_failed"},
+        )
+        self._restore_event_state(escalation.get("bundle"))
+        self._last_analysis_mode = "single_frame"
+        self._last_requested_mode = "local_primary"
+        self._last_frame_count = 1
+        self._last_fallback_reason = f"{escalation.get('reason') or 'local_primary:vehicle_no_make'};cloud_failed"
+        return local_result
+
+    async def _submit_snapshot(
+        self,
+        snapshot_result: SnapshotResult,
+        camera: Camera,
+        event_type: str,
+        is_doorbell_ring: bool = False,
+        clip_path: Optional[Path] = None,
+        detection: Optional[Any] = None,
+        clip_plan: Optional[Any] = None,
+        escalation: Optional[dict] = None,
+    ) -> Optional["AIResult"]:
+        """The fallback chain behind ``submit_snapshot_for_analysis``."""
         # Reset tracking state for this event
         self._last_analysis_mode = None
         self._last_requested_mode = None
@@ -108,6 +150,101 @@ class ProtectAIPipeline:
                         f"Pre-AI context failed for camera '{camera.name}' (continuing): {ctx_err}",
                         extra={"camera_id": camera.id, "error": str(ctx_err)},
                     )
+
+            # === Local-first (AI_PRIMARY=local, #691) ===
+            # The local model answers first. Cloud runs below only when the
+            # local answer is unusable and the daily cloud cap has room.
+            from app.services.local_first import LocalFirstConfig
+
+            local_first = LocalFirstConfig.from_settings()
+            cloud_is_fallback = False
+            if local_first.enabled:
+                # This singleton keeps per-event state, and the local wait can
+                # be long while other events run. Restore this event's state
+                # after the await so the handler reads its own context.
+                own_bundle = self._last_context_bundle
+                local_result, problem = await self._try_local_primary(
+                    snapshot_result, camera, event_type, local_timestamp, custom_prompt, local_first
+                )
+                self._restore_event_state(own_bundle)
+                from app.services.local_first import (
+                    get_cloud_fallback_budget,
+                    should_escalate_night_vehicle,
+                    should_escalate_vehicle_make,
+                )
+
+                budget = get_cloud_fallback_budget(local_first.daily_cloud_cap)
+                no_make = problem is None and should_escalate_vehicle_make(
+                    local_result, event_type, local_first
+                )
+                night_unidentified = (
+                    problem is None
+                    and not no_make
+                    and should_escalate_night_vehicle(local_result, event_type, local_first)
+                )
+                escalate_reason = "vehicle_no_make" if no_make else "night_vehicle_unidentified"
+                if no_make or night_unidentified:
+                    # The local model described a vehicle without its make, so
+                    # the make-based entity linking (#679) has nothing to use.
+                    # Ask the cloud chain once, within the daily cap (#755).
+                    if budget.try_acquire():
+                        logger.info(
+                            "Local answer needs cloud for vehicle ID (%s); escalating (%s/%s today)",
+                            escalate_reason,
+                            budget.used,
+                            budget.cap,
+                            extra={
+                                "event_type": "local_primary_vehicle_make_escalation",
+                                "camera_id": getattr(camera, "id", None),
+                            },
+                        )
+                        if escalation is not None:
+                            escalation["local_result"] = local_result
+                            escalation["bundle"] = own_bundle
+                            escalation["reason"] = f"local_primary:{escalate_reason}"
+                        self._last_fallback_reason = f"local_primary:{escalate_reason}"
+                        cloud_is_fallback = True
+                    else:
+                        logger.info(
+                            "Local answer needs cloud for vehicle ID (%s); daily cloud cap (%s) reached, keeping it",
+                            escalate_reason,
+                            budget.cap,
+                            extra={"event_type": "local_primary_vehicle_make_cap_reached"},
+                        )
+                        self._last_fallback_reason = f"local_primary:{escalate_reason};cloud_cap_reached"
+                        self._last_analysis_mode = "single_frame"
+                        self._last_requested_mode = "local_primary"
+                        self._last_frame_count = 1
+                        return local_result
+                elif problem is None:
+                    self._last_analysis_mode = "single_frame"
+                    self._last_requested_mode = "local_primary"
+                    self._last_frame_count = 1
+                    return local_result
+            if local_first.enabled and problem is not None:
+                if not budget.try_acquire():
+                    logger.warning(
+                        "Local answer unusable (%s) and the daily cloud fallback cap (%s) is reached",
+                        problem,
+                        budget.cap,
+                        extra={"event_type": "local_primary_cloud_cap_reached", "reason": problem},
+                    )
+                    self._last_analysis_mode = "single_frame"
+                    self._last_requested_mode = "local_primary"
+                    self._last_frame_count = 1
+                    self._last_fallback_reason = f"local_primary:{problem};cloud_cap_reached"
+                    if problem == "low_confidence":
+                        return local_result  # stored and flagged low confidence
+                    return _local_failure(problem)
+                logger.info(
+                    "Local answer unusable (%s); using cloud fallback (%s/%s today)",
+                    problem,
+                    budget.used,
+                    budget.cap,
+                    extra={"event_type": "local_primary_cloud_fallback", "reason": problem},
+                )
+                self._last_fallback_reason = f"local_primary:{problem}"
+                cloud_is_fallback = True
 
             # The camera's configured analysis_mode is AUTHORITATIVE. The pipeline is
             # NOT opportunistic: it does not silently upgrade a single_frame camera to
@@ -234,6 +371,7 @@ class ProtectAIPipeline:
                 detected_objects=None,
                 custom_prompt=custom_prompt,
                 camera_id=camera.id,
+                extended_budget=cloud_is_fallback,
             )
 
             self._last_analysis_mode = "single_frame"
@@ -311,6 +449,63 @@ class ProtectAIPipeline:
         except Exception as e:
             logger.warning(f"Frame extraction failed for clip {clip_path}: {e}")
             return [], []
+
+    def _restore_event_state(self, bundle: Any) -> None:
+        """Reset per-event tracking to this event after a long await."""
+        self._last_analysis_mode = None
+        self._last_requested_mode = None
+        self._last_frame_count = None
+        self._last_fallback_reason = None
+        self._last_audio_transcription = None
+        self._last_extracted_frames = []
+        self._last_frame_timestamps = []
+        self._last_context_bundle = bundle
+        self._last_subject_crop_count = 0
+
+    async def _try_local_primary(
+        self,
+        snapshot_result: SnapshotResult,
+        camera: Camera,
+        event_type: Optional[str],
+        local_timestamp: Optional[str],
+        custom_prompt: Optional[str],
+        config: Any,
+    ):
+        """Ask the local model first. Returns (result or None, problem or None)."""
+        from app.services.local_first import local_answer_problem
+        from app.services.local_vlm_fallback import (
+            RedescribeJob,
+            get_local_vlm_fallback_service,
+        )
+
+        service = get_local_vlm_fallback_service()
+        job = RedescribeJob(
+            event_id="live",
+            image_base64=getattr(snapshot_result, "image_base64", None) or "",
+            camera_id=getattr(camera, "id", None),
+            camera_name=getattr(camera, "name", "") or "",
+            event_type=event_type,
+            local_timestamp=local_timestamp,
+            custom_prompt=custom_prompt,
+        )
+        outcome = await service.describe_now(job, config.max_wait_ms / 1000.0)
+        if outcome.result is None:
+            problem = "busy" if outcome.reason == "busy" else f"local_{outcome.reason}".split(":")[0]
+        else:
+            problem = local_answer_problem(outcome.result, config.min_confidence)
+        logger.info(
+            "Local-first analysis for camera '%s': %s (waited %.1fs)",
+            getattr(camera, "name", ""),
+            problem or "ok",
+            outcome.waited_s,
+            extra={
+                "event_type": "local_primary_result",
+                "outcome": problem or "ok",
+                "waited_ms": int(outcome.waited_s * 1000),
+                "elapsed_ms": getattr(outcome.result, "response_time_ms", None),
+            },
+        )
+        return outcome.result, problem
 
     async def _try_video_native_analysis(
         self,
@@ -414,3 +609,32 @@ def get_protect_ai_pipeline() -> "ProtectAIPipeline":
 
 def reset_protect_ai_pipeline() -> None:
     ProtectAIPipeline._reset_instance()
+
+
+def _local_failure(problem: str) -> "AIResult":
+    """Failed result for a local-first event that gets no cloud fallback."""
+    from app.services.ai_types import AIResult as _AIResult
+
+    return _AIResult(
+        description="",
+        confidence=0,
+        objects_detected=[],
+        provider="local",
+        tokens_used=0,
+        response_time_ms=0,
+        cost_estimate=0.0,
+        success=False,
+        error=f"local-first: {problem}; cloud fallback cap reached",
+    )
+
+
+def _carry_frame_condition(local_result: Any, cloud_result: Any) -> None:
+    """Keep the local low-light / IR reading on an escalated cloud answer so
+    colour is still ignored for matching on that frame."""
+    local_ident = getattr(local_result, "identification", None)
+    cloud_ident = getattr(cloud_result, "identification", None)
+    if not (isinstance(local_ident, dict) and isinstance(cloud_ident, dict)):
+        return
+    condition = local_ident.get("frame_condition")
+    if condition and "frame_condition" not in cloud_ident and cloud_ident.get("object_type") != "none":
+        cloud_ident["frame_condition"] = condition

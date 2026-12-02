@@ -107,6 +107,47 @@ def is_loopback_host(host: str) -> bool:
         return False
 
 
+def prepare_low_light(image_base64: str, prompt: str):
+    """Night handling before a local call: (image, prompt, FrameLight or None).
+
+    Behind NIGHT_VEHICLE_LOW_LIGHT_ENABLED. A low-light or IR frame is
+    enhanced (CLAHE or gamma) and the prompt gets a note so the model does
+    not guess colour. Never raises.
+    """
+    try:
+        from app.services.night_vision import (
+            LowLightConfig,
+            apply_low_light_note,
+            classify_frame,
+            enhance_low_light,
+            low_light_prompt_note,
+        )
+
+        cfg = LowLightConfig.from_settings()
+        if not cfg.enabled or not image_base64:
+            return image_base64, prompt, None
+        light = classify_frame(image_base64, cfg.dark_luma)
+        if light is None or not light.is_low_light:
+            return image_base64, prompt, light
+        enhanced = image_base64
+        if cfg.method in ("clahe", "gamma"):
+            enhanced = enhance_low_light(image_base64, cfg.method)
+        note = low_light_prompt_note(light, enhanced=enhanced is not image_base64)
+        return enhanced, apply_low_light_note(prompt, note), light
+    except Exception as exc:  # noqa: BLE001 - never block the local call
+        logger.debug("Low-light preparation skipped (%s)", type(exc).__name__)
+        return image_base64, prompt, None
+
+
+def tag_frame_condition(result: Any, light: Any) -> None:
+    """Record the frame condition on the parsed identification (colour gating)."""
+    if light is None or result is None:
+        return
+    ident = getattr(result, "identification", None)
+    if isinstance(ident, dict) and ident.get("object_type") != "none":
+        ident["frame_condition"] = light.condition
+
+
 @dataclass
 class RedescribeJob:
     """Everything the background call needs, captured before the handler returns."""
@@ -122,6 +163,15 @@ class RedescribeJob:
     # this event's pre-AI context. Optional so the service works without it.
     fields_builder: Optional[FieldsBuilder] = None
     created_monotonic: float = field(default_factory=time.monotonic)
+
+
+@dataclass
+class PrimaryOutcome:
+    """Result of a live local-first call. ``result`` is None when no call ran."""
+
+    result: Optional[AIResult]
+    reason: str
+    waited_s: float
 
 
 class LocalVLMFallbackService:
@@ -316,7 +366,37 @@ class LocalVLMFallbackService:
         )
         return ensure_identification_prompt(prompt)
 
-    async def redescribe(self, job: RedescribeJob) -> AIResult:
+    async def describe_now(self, job: RedescribeJob, max_wait_s: float) -> "PrimaryOutcome":
+        """Live local-first call: wait for the single local slot, then describe.
+
+        Queue wait plus the call must fit in ``max_wait_s``. Shares the
+        one-at-a-time slot with background re-descriptions. Never raises.
+        Returns the result (possibly failed) and a short reason label.
+        """
+        if not self.enabled:
+            return PrimaryOutcome(None, "disabled", 0.0)
+        if not job.image_base64:
+            return PrimaryOutcome(None, "no_image", 0.0)
+        start = time.monotonic()
+        semaphore = self._get_semaphore()
+        try:
+            await asyncio.wait_for(semaphore.acquire(), timeout=max(0.0, max_wait_s))
+        except asyncio.TimeoutError:
+            self.stats["primary_busy"] = self.stats.get("primary_busy", 0) + 1
+            return PrimaryOutcome(None, "busy", time.monotonic() - start)
+        try:
+            waited = time.monotonic() - start
+            remaining = max_wait_s - waited
+            if remaining < 1.0:
+                return PrimaryOutcome(None, "busy", waited)
+            result = await self.redescribe(job, timeout_s=min(self.config.timeout_ms / 1000.0, remaining))
+            return PrimaryOutcome(result, "ok" if result.success else "error", waited)
+        except Exception as exc:  # noqa: BLE001 - live path must not raise
+            return PrimaryOutcome(None, f"error:{type(exc).__name__}", time.monotonic() - start)
+        finally:
+            semaphore.release()
+
+    async def redescribe(self, job: RedescribeJob, timeout_s: Optional[float] = None) -> AIResult:
         """One bounded local call. Returns a failed AIResult instead of raising."""
         from app.services.ai_providers.local_provider import (
             LOCAL_PROVIDER_NAME,
@@ -324,14 +404,15 @@ class LocalVLMFallbackService:
         )
 
         start = time.time()
-        timeout_s = self.config.timeout_ms / 1000.0
+        timeout_s = self.config.timeout_ms / 1000.0 if timeout_s is None else float(timeout_s)
         try:
             prompt = self.build_prompt(job)
             # PIL work off the event loop; the provider then sees a small image.
             image = await asyncio.to_thread(
                 downscale_image_base64, job.image_base64, self.config.max_image_side
             )
-            return await asyncio.wait_for(
+            image, prompt, light = await asyncio.to_thread(prepare_low_light, image, prompt)
+            result = await asyncio.wait_for(
                 self._get_provider().generate_description(
                     image,
                     job.camera_name,
@@ -342,6 +423,8 @@ class LocalVLMFallbackService:
                 ),
                 timeout=timeout_s + 2.0,
             )
+            tag_frame_condition(result, light)
+            return result
         except asyncio.TimeoutError:
             error = f"timeout after {int(timeout_s * 1000)}ms"
         except Exception as exc:  # noqa: BLE001

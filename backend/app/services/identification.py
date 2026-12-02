@@ -87,6 +87,7 @@ or two sentences, follow this length instead.
 
 Cover what is visible:
 - who or what: clothing, apparent age or build, vehicle make, model and color, or animal type
+- for a vehicle, distinguishing features you can see, such as a full-width front light bar or a missing front plate
 - what they do across the frames, in time order
 - where they are in the scene
 - direction of travel
@@ -110,6 +111,12 @@ Fields:
 - action: a short action you can actually see, or "cannot_tell"
 - direction: toward camera, away, left, right, or "cannot_tell"
 - package_or_carrier: "package", UPS, FedEx, USPS, Amazon, DHL, "none", or "cannot_tell"
+- vehicle_make: when object_type is vehicle, the make you can see from its badge, logo, or distinctive body (for example Tesla, BMW, Ford), otherwise "cannot_tell". Also write the make in the description when you can see it
+- vehicle_model: the model you can see (for example Model Y, X3), otherwise "cannot_tell"
+- front_light_bar: for a vehicle whose front is visible, "yes" when one continuous light bar runs the full width of the front, "no" when the headlights are separate, otherwise "unknown"
+- front_plate_present: for a vehicle whose front is visible, "yes" when a front licence plate is mounted, "no" when the front has none, otherwise "unknown". Never read the plate
+- headlight_pattern: for a vehicle whose lights are visible (especially at night), "full_width_light_bar" when one continuous light runs the full width of the front, "split_headlights" for two separate headlight units, "round_headlights" for two round headlights, otherwise "cannot_tell"
+- drl_shape: the daytime-running / accent light shape you can see: "line", "l_shape", "c_shape", "ring", "none", otherwise "cannot_tell"
 
 A package is a parcel, box, padded mailer, or delivery bag that is carried, dropped off or picked up, or lying at the door. Ordinary handheld items are not packages: paper, mail, a phone, an ordinary bag, a cup, a sheet of paper, or a small book. Use object_type "package" only for that same kind of item. Name a carrier (UPS, FedEx, USPS, Amazon, or DHL) only when a delivery-service cue is visible, such as a uniform, a branded vehicle, or a scanner. When you are unsure whether an item is a package, use "none" or "cannot_tell" rather than "package".
 
@@ -238,6 +245,72 @@ def _parse_package(value: Any) -> str:
     return CANNOT_TELL
 
 
+VEHICLE_FIELDS = ("vehicle_make", "vehicle_model")
+_NO_VEHICLE_DETAIL = {CANNOT_TELL, UNKNOWN, "cant_tell", "unsure", "none", "n/a", "null", ""}
+
+
+VEHICLE_TRAIT_FIELDS = ("front_light_bar", "front_plate_present")
+
+# Night lighting signature (structured; optional).
+HEADLIGHT_PATTERNS = ("full_width_light_bar", "split_headlights", "round_headlights")
+DRL_SHAPES = ("line", "l_shape", "c_shape", "ring", "none")
+LIGHTING_FIELDS = {"headlight_pattern": HEADLIGHT_PATTERNS, "drl_shape": DRL_SHAPES}
+FRAME_CONDITION_VALUES = ("normal", "low_light", "ir")
+
+
+def _parse_choice(value: Any, choices: Sequence[str]) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    text = value.strip().lower().replace("-", "_").replace(" ", "_")
+    return text if text in choices else None
+
+
+def _parse_likely_vehicle(value: Any) -> Optional[Dict[str, Any]]:
+    """A stored context guess (never a link). Only known keys survive."""
+    if not isinstance(value, dict):
+        return None
+    entity_id = value.get("entity_id")
+    name = value.get("name")
+    if not isinstance(entity_id, str) or not entity_id or not isinstance(name, str) or not name.strip():
+        return None
+    basis = [b for b in (value.get("basis") or []) if isinstance(b, str)][:4]
+    score = value.get("score")
+    return {
+        "entity_id": entity_id[:64],
+        "name": _clip_text(name, empty="", limit=60),
+        "label": f"likely {_clip_text(name, empty='', limit=60)} (guess)",
+        "basis": basis,
+        "score": round(float(score), 2) if isinstance(score, (int, float)) else None,
+        "is_guess": True,
+    }
+_YES = {"yes", "true", "y", "present"}
+_NO = {"no", "false", "n", "absent", "none"}
+
+
+def _parse_yes_no(value: Any) -> Optional[str]:
+    """'yes' / 'no' for a visible trait, None for unknown or anything else."""
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if not isinstance(value, str):
+        return None
+    text = value.strip().lower()
+    if text in _YES:
+        return "yes"
+    if text in _NO:
+        return "no"
+    return None
+
+
+def _parse_vehicle_detail(value: Any) -> Optional[str]:
+    """A make or model the model named, lowercased, or None for cannot-tell."""
+    if not isinstance(value, str):
+        return None
+    text = _clip_text(value, empty="", limit=40).lower()
+    if text.replace(" ", "_").replace("'", "") in _NO_VEHICLE_DETAIL:
+        return None
+    return text
+
+
 def empty_identification() -> Dict[str, Any]:
     return {
         "object_type": UNKNOWN,
@@ -261,6 +334,27 @@ def _from_mapping(data: dict, *, check_package_wording: bool = False) -> Dict[st
     if ident["direction"] in {"unknown", "n/a", "none"}:
         ident["direction"] = CANNOT_TELL
     ident["package_or_carrier"] = _parse_package(data.get("package_or_carrier"))
+    for key in VEHICLE_FIELDS:
+        # Optional (#755): only kept when the model named one, so older rows
+        # and non-vehicle events keep the original field set.
+        value = _parse_vehicle_detail(data.get(key))
+        if value is not None:
+            ident[key] = value
+    for key in VEHICLE_TRAIT_FIELDS:
+        # Optional distinguishing features (#755): kept only as yes/no.
+        trait = _parse_yes_no(data.get(key))
+        if trait is not None:
+            ident[key] = trait
+    for key, choices in LIGHTING_FIELDS.items():
+        choice = _parse_choice(data.get(key), choices)
+        if choice is not None:
+            ident[key] = choice
+    frame_condition = _parse_choice(data.get("frame_condition"), FRAME_CONDITION_VALUES)
+    if frame_condition is not None:
+        ident["frame_condition"] = frame_condition
+    likely = _parse_likely_vehicle(data.get("likely_vehicle"))
+    if likely is not None:
+        ident["likely_vehicle"] = likely
     if check_package_wording:
         # Fresh model JSON only. Stored rows have no description, and re-checking
         # them would clear a package that was already accepted.
@@ -272,6 +366,8 @@ def _from_mapping(data: dict, *, check_package_wording: bool = False) -> Dict[st
         ident["action"] = CANNOT_TELL
         ident["direction"] = CANNOT_TELL
         ident["package_or_carrier"] = "none"
+        for key in VEHICLE_FIELDS + VEHICLE_TRAIT_FIELDS + tuple(LIGHTING_FIELDS) + ("likely_vehicle",):
+            ident.pop(key, None)
     return ident
 
 
@@ -502,7 +598,8 @@ def confidence_from_identification(
     """Derive a 0–100 confidence from structured identification.
 
     Preference order:
-    1. Explicit model-reported ``ai_confidence`` when it is an int/float in 0–100.
+    1. Explicit model-reported ``ai_confidence`` when ``normalize_confidence``
+       accepts it (0–100, or a 0–1 score scaled to 0–100; #745/#747).
        (Stored separately on ``AIResult.ai_confidence`` for MQTT/UI.)
     2. Otherwise score parsed fields:
        - Concrete subject (person/vehicle/package/animal): base 70
@@ -515,9 +612,13 @@ def confidence_from_identification(
        - −5 when a concrete subject has no count
        Result is clamped to 0–100.
     """
-    if isinstance(ai_confidence, (int, float)):
-        reported = int(ai_confidence)
-        if 0 <= reported <= 100:
+    if ai_confidence is not None:
+        # Usually already normalized by the provider parser; don't count an
+        # exactly-1 value a second time (#747).
+        from app.services.ai_providers.base import normalize_confidence
+
+        reported = normalize_confidence(ai_confidence, count_exact_one=False)
+        if reported is not None:
             return reported
 
     ident = identification if isinstance(identification, Mapping) else empty_identification()

@@ -37,6 +37,10 @@ from app.models.user_audit_log import UserAuditLog, AuditAction
 from app.models.hot_activity import HotCameraActivity, HotEntityActivity
 
 __all__ = [
+    "Incident",
+    "IncidentDelivery",
+    "ShadowResult",
+    "ShadowDailySummary",
     "ProtectController",
     "Camera",
     "MotionEvent",
@@ -80,3 +84,5 @@ __all__ = [
     "HotCameraActivity",
     "HotEntityActivity",
 ]
+from app.models.incident import Incident, IncidentDelivery
+from app.models.shadow_result import ShadowDailySummary, ShadowResult

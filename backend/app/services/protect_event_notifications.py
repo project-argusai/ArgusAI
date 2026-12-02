@@ -233,6 +233,18 @@ class ProtectEventNotifier:
                 extra={"event_type": "protect_push_suppressed_blocked", "event_id": snap.event_id},
             )
             return 0
+        # One push per incident when notify_per_incident is on (no-op when off).
+        try:
+            from app.services.incident_notifications import push_allowed
+
+            with session_factory() as db:
+                if not push_allowed(db, snap.event_id):
+                    return 0
+        except Exception as exc:
+            logger.warning(
+                "Incident push gate unavailable; sending",
+                extra={"event_id": snap.event_id, "error_type": type(exc).__name__},
+            )
         claim = self._claim_push_slot(snap)
         if claim is None:
             logger.info(
@@ -247,7 +259,10 @@ class ProtectEventNotifier:
             return 0
 
         from app.services.carrier_extractor import CARRIER_DISPLAY_NAMES
-        from app.services.push_notification_service import send_event_notification
+        from app.services.push_notification_service import (
+            classify_push_outcome,
+            send_event_notification,
+        )
 
         detection = "ring" if snap.is_doorbell_ring else snap.smart_detection_type
         results: List[Any] = []
@@ -267,7 +282,9 @@ class ProtectEventNotifier:
                     delivery_carrier=snap.delivery_carrier,
                     delivery_carrier_display=CARRIER_DISPLAY_NAMES.get(snap.delivery_carrier or ""),
                     db=db,
-                ) or []
+                )
+                if results is None:
+                    results = []
         finally:
             # Nothing was attempted (no subscriptions, all filtered by
             # preferences, or the send raised): don't hold the camera window.
@@ -278,6 +295,7 @@ class ProtectEventNotifier:
             extra={
                 "event_type": "protect_push_sent",
                 "event_id": snap.event_id,
+                "outcome": classify_push_outcome(results),
                 "attempted": len(results),
                 "successful": sum(1 for r in results if getattr(r, "success", False)),
             },

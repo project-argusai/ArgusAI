@@ -70,6 +70,10 @@ def _csv_formula_safe(value) -> str:
     return text_value
 
 
+def _escape_like(value: str) -> str:
+    """Escape LIKE/ILIKE wildcards so user input matches literally (#753)."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
 
 router = APIRouter(prefix="/events", tags=["events"])
 
@@ -664,12 +668,23 @@ def list_events(
 
         # Apply full-text search using FTS5
         if search_query:
-            # Query FTS5 virtual table for matching event IDs
-            fts_query = db.execute(
-                text("SELECT id FROM events_fts WHERE description MATCH :query"),
-                {"query": search_query}
-            )
-            matching_ids = [row[0] for row in fts_query.fetchall()]
+            if db.get_bind().dialect.name == "sqlite":
+                # Query FTS5 virtual table for matching event IDs
+                fts_query = db.execute(
+                    text("SELECT id FROM events_fts WHERE description MATCH :query"),
+                    {"query": search_query}
+                )
+                matching_ids = [row[0] for row in fts_query.fetchall()]
+            else:
+                # #753: FTS5 is SQLite-only. Fall back to a case-insensitive
+                # substring match; Postgres full-text search is out of scope.
+                matching_ids = [
+                    row[0] for row in db.query(Event.id).filter(
+                        Event.description.ilike(
+                            f"%{_escape_like(search_query)}%", escape="\\"
+                        )
+                    ).all()
+                ]
 
             if matching_ids:
                 query = query.filter(Event.id.in_(matching_ids))
@@ -717,6 +732,8 @@ def list_events(
 
         # Enrich events with camera_name and feedback
         correlated_by_event = _correlated_responses_by_event_id(db, events)
+        from app.services.incident_service import incidents_for_events
+        incidents_by_group = incidents_for_events(db, events)
         enriched_events = []
         for event in events:
             event_dict = {
@@ -737,6 +754,7 @@ def list_events(
                 "created_at": event.created_at,
                 "correlation_group_id": event.correlation_group_id,
                 "correlated_events": correlated_by_event.get(event.id),
+                "incident": incidents_by_group.get(event.correlation_group_id) if event.correlation_group_id else None,
                 "provider_used": event.provider_used,
                 "prompt_variant": getattr(event, 'prompt_variant', None),
                 "fallback_reason": event.fallback_reason,
@@ -1841,6 +1859,16 @@ async def get_event(
         except Exception as entities_error:
             logger.debug(f"Could not get entities for event {event_id}: {entities_error}")
 
+        # Combined multi-camera incident result (null when none).
+        try:
+            from app.services.incident_service import incidents_for_events
+
+            event_dict["incident"] = incidents_for_events(db, [event]).get(event.correlation_group_id)
+        except Exception as incident_error:
+            logger.debug(
+                "Could not get incident for event %s: %s", event_id, type(incident_error).__name__
+            )
+
         # Story P4-5.1: Add feedback if exists
         if event.feedback:
             event_dict["feedback"] = FeedbackResponse.model_validate(event.feedback)
@@ -1879,6 +1907,54 @@ def _reanalysis_provider_failure(result) -> HTTPException:
         else status.HTTP_503_SERVICE_UNAVAILABLE
     )
     return HTTPException(status_code=code, detail=client_reanalysis_error(raw))
+
+
+async def _local_first_reanalysis(image_base64: str, event, camera):
+    """Local-first for manual re-analysis (AI_PRIMARY=local, #691).
+
+    Returns the local model's result when it is usable, else None so the
+    caller runs the cloud chain. A cloud fallback counts against
+    CLOUD_FALLBACK_DAILY_CAP like a live event. When the cap is reached, a
+    low-confidence local answer is kept and anything else becomes a 503.
+    Returns None straight away when local-first is off.
+    """
+    from app.services.local_first import (
+        LocalFirstConfig,
+        get_cloud_fallback_budget,
+        try_local_reanalysis,
+    )
+
+    config = LocalFirstConfig.from_settings()
+    if not config.enabled or not image_base64:
+        return None
+    local_result, problem = await try_local_reanalysis(
+        image_base64,
+        event_id=str(event.id),
+        camera=camera,
+        local_timestamp=event.timestamp.isoformat() if event.timestamp else None,
+        config=config,
+    )
+    if problem is None:
+        return local_result
+    budget = get_cloud_fallback_budget(config.daily_cloud_cap)
+    if budget.try_acquire():
+        logger.info(
+            "Re-analysis local answer unusable (%s); using cloud fallback (%s/%s today)",
+            problem,
+            budget.used,
+            budget.cap,
+            extra={"event_type": "reanalyze_local_cloud_fallback", "reason": problem},
+        )
+        return None
+    logger.warning(
+        "Re-analysis local answer unusable (%s) and the daily cloud fallback cap (%s) is reached",
+        problem,
+        budget.cap,
+        extra={"event_type": "reanalyze_cloud_cap_reached", "reason": problem},
+    )
+    if problem == "low_confidence" and local_result is not None:
+        return local_result
+    raise _reanalysis_provider_failure(local_result)
 
 
 @router.post("/{event_id}/reanalyze", response_model=EventResponse, dependencies=_REQUIRE_OPERATOR)
@@ -2091,14 +2167,16 @@ async def reanalyze_event(
                     detail="Thumbnail image is corrupted or invalid. Please capture a new event."
                 )
 
-            result = await ai_service.generate_description(
-                frame=frame,
-                camera_name=camera.name,
-                timestamp=event.timestamp.isoformat(),
-                detected_objects=json.loads(event.objects_detected) if isinstance(event.objects_detected, str) else event.objects_detected,
-                sla_timeout_ms=_MANUAL_ANALYSIS_SLA_MS,
-                user_initiated=True,
-            )
+            result = await _local_first_reanalysis(image_base64, event, camera)
+            if result is None:
+                result = await ai_service.generate_description(
+                    frame=frame,
+                    camera_name=camera.name,
+                    timestamp=event.timestamp.isoformat(),
+                    detected_objects=json.loads(event.objects_detected) if isinstance(event.objects_detected, str) else event.objects_detected,
+                    sla_timeout_ms=_MANUAL_ANALYSIS_SLA_MS,
+                    user_initiated=True,
+                )
 
         elif analysis_mode == 'multi_frame' and video_path:
             # Honor the admin-configured frame budget. A stored detection box
@@ -2158,15 +2236,22 @@ async def reanalyze_event(
                     _, buffer = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
                     frame_bytes.append(buffer.tobytes())
 
-            result = await ai_service.describe_images(
-                images=frame_bytes,
-                camera_name=camera.name,
-                timestamp=event.timestamp.isoformat(),
-                detected_objects=json.loads(event.objects_detected) if isinstance(event.objects_detected, str) else event.objects_detected,
-                subject_crop_count=subject_crop_count,
-                sla_timeout_ms=_MANUAL_ANALYSIS_SLA_MS,
-                user_initiated=True,
+            # Local-first sends the middle frame (the local model reads one image).
+            result = await _local_first_reanalysis(
+                base64.b64encode(frame_bytes[len(frame_bytes) // 2]).decode("ascii"),
+                event,
+                camera,
             )
+            if result is None:
+                result = await ai_service.describe_images(
+                    images=frame_bytes,
+                    camera_name=camera.name,
+                    timestamp=event.timestamp.isoformat(),
+                    detected_objects=json.loads(event.objects_detected) if isinstance(event.objects_detected, str) else event.objects_detected,
+                    subject_crop_count=subject_crop_count,
+                    sla_timeout_ms=_MANUAL_ANALYSIS_SLA_MS,
+                    user_initiated=True,
+                )
 
         elif analysis_mode == 'video_native' and video_path:
             from app.services.settings_service import SettingsService

@@ -454,3 +454,32 @@ class TestBurstOpenAI:
         assert out["backend"] == "ollama" and out["process_name"] == "ollama"
         assert out["prompt_tokens_total"] == 18 and out["completion_tokens_total"] == 6
         assert set(names) == {"ollama"}
+
+
+class TestHealthGuard:
+    def test_single_blip_is_retried(self, bench):
+        seq = iter([TimeoutError(), _FakeResp({"status": "healthy"})])
+
+        def fake_urlopen(url, timeout=None):
+            nxt = next(seq)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
+
+        with patch("urllib.request.urlopen", fake_urlopen):
+            assert bench.common.backend_healthy(retry_delay=0) is True
+
+    def test_persistent_failure_is_unhealthy(self, bench):
+        calls = []
+
+        def fake_urlopen(url, timeout=None):
+            calls.append(1)
+            raise TimeoutError()
+
+        with patch("urllib.request.urlopen", fake_urlopen):
+            assert bench.common.backend_healthy(attempts=3, retry_delay=0) is False
+        assert len(calls) == 3
+
+    def test_degraded_status_is_unhealthy(self, bench):
+        with patch("urllib.request.urlopen", lambda url, timeout=None: _FakeResp({"status": "degraded"})):
+            assert bench.common.backend_healthy(retry_delay=0) is False

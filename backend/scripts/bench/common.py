@@ -24,12 +24,19 @@ def bench_dir(sub: str = "") -> Path:
     return p
 
 
-def backend_healthy(timeout: float = 5.0) -> bool:
-    try:
-        with urllib.request.urlopen(HEALTH_URL, timeout=timeout) as r:
-            return json.loads(r.read()).get("status") == "healthy"
-    except Exception:
-        return False
+def backend_healthy(timeout: float = 5.0, attempts: int = 2, retry_delay: float = 1.0) -> bool:
+    """True when /health reports `healthy`. A single slow or failed probe is
+    retried (up to `attempts` in total) so one blip does not abort a long run."""
+    for i in range(max(1, attempts)):
+        try:
+            with urllib.request.urlopen(HEALTH_URL, timeout=timeout) as r:
+                if json.loads(r.read()).get("status") == "healthy":
+                    return True
+        except Exception:
+            pass
+        if i + 1 < attempts:
+            time.sleep(retry_delay)
+    return False
 
 
 def require_healthy() -> None:

@@ -40,7 +40,7 @@
     "svgo@4": "4.1.0",
     "websocket-driver": "^0.7.5",
     "webpack-dev-server": "^5.2.6",
-    "http-proxy-middleware": "^2.0.10",
+    "http-proxy-middleware": "^2.0.12",
     "joi": "^17.13.8",
     "@babel/core": "^7.29.7",
     "@docusaurus/bundler": {

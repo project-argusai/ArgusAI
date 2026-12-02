@@ -45,6 +45,10 @@ from app.schemas.camera import (
 )
 from app.schemas.stream_config import StreamStatusResponse  # #691 Phase 3
 from app.services.stream_config import resolve_stream_config, serialize_stream_config
+from app.services.protect_stream_manager import (  # #691 Phase 3 PR2
+    CameraStreamLiveStatus,
+    get_protect_stream_manager,
+)
 from app.schemas.motion import (
     MotionConfigUpdate, MotionConfigResponse, MotionTestRequest, MotionTestResponse,
     DetectionZone, DetectionSchedule
@@ -534,6 +538,10 @@ async def update_camera(
         db.commit()
         db.refresh(camera)
 
+        # #691 Phase 3 PR2: let the Protect stream manager pick up stream_config
+        # / enable changes for this camera only. No-op while it is disabled.
+        get_protect_stream_manager().request_reconcile(camera_id_str)
+
         # Handle camera thread lifecycle
         if restart_needed and camera.is_enabled:
             # Stop and restart camera
@@ -579,9 +587,11 @@ def get_camera_stream_status(
     the admin system-setting overrides and the global defaults, and
     ``effective_config.sources`` says where each value came from.
 
-    No stream worker exists yet (PR1 stores configuration only), so the live
-    fields always read inactive: ``connected`` false, zero fps, ring depth and
-    reconnects. PR2 wires real metrics into this response.
+    The live fields come from the Protect stream manager. When
+    ``PROTECT_STREAM_ENABLED`` is false, or no reader runs for this camera,
+    they keep their inactive defaults: ``active``/``connected`` false, zero
+    fps, ring depth, ring bytes and reconnects. ``last_error`` is a short
+    sanitized code; stream URLs are never returned.
 
     Raises:
         404: Camera not found
@@ -593,15 +603,21 @@ def get_camera_stream_status(
             detail=f"Camera {camera_id} not found"
         )
     effective = resolve_stream_config(camera, db=db)
+    live = CameraStreamLiveStatus()
+    if effective.enabled:
+        live = get_protect_stream_manager().get_status(str(camera.id))
     return StreamStatusResponse(
         camera_id=str(camera.id),
-        active=False,
-        connected=False,
-        channel=None,
-        measured_fps=0.0,
-        ring_depth_seconds=0.0,
-        reconnect_count=0,
-        last_error=None,
+        active=live.active,
+        connected=live.connected,
+        channel=live.channel,
+        measured_fps=live.measured_fps,
+        ring_depth_seconds=live.ring_depth_seconds,
+        reconnect_count=live.reconnect_count,
+        last_error=live.last_error,
+        ring_active=live.ring_active,
+        ring_channel=live.ring_channel,
+        ring_bytes=live.ring_bytes,
         effective_config=effective,
     )
 
@@ -647,6 +663,7 @@ async def delete_camera(
         # Delete from database
         db.delete(camera)
         db.commit()
+        get_protect_stream_manager().request_reconcile(camera_id_str)  # #691 PR2
 
         logger.info(f"Camera deleted: {camera_id_str} ({camera.name})")
 

@@ -481,3 +481,137 @@ def test_discovered_camera_schema_has_stream_config():
         protect_camera_id="p1", name="Test", type="camera", model="G4",
         is_online=True, is_doorbell=False,
     ).stream_config is None
+
+
+# --- PR2: live stream-status from the Protect stream manager -----------------
+
+from app.core.config import settings as _app_settings  # noqa: E402
+from app.services.protect_stream_manager import (  # noqa: E402
+    CameraStreamLiveStatus,
+    DesiredCameraStream,
+    ProtectStreamManager,
+)
+
+_INACTIVE = {
+    "active": False, "connected": False, "channel": None, "measured_fps": 0.0,
+    "ring_depth_seconds": 0.0, "reconnect_count": 0, "last_error": None,
+    "ring_active": False, "ring_channel": None, "ring_bytes": 0,
+}
+
+
+def _live_fields(body):
+    return {k: body[k] for k in _INACTIVE}
+
+
+@pytest.fixture
+def stream_enabled(monkeypatch):
+    monkeypatch.setattr(_app_settings, "PROTECT_STREAM_ENABLED", True)
+    yield
+    ProtectStreamManager().cleanup()
+
+
+def test_stream_status_disabled_never_reads_manager(monkeypatch):
+    assert _app_settings.PROTECT_STREAM_ENABLED is False
+    monkeypatch.setattr(ProtectStreamManager, "get_status",
+                        lambda self, cid: pytest.fail("manager must not be read while disabled"))
+    _, cam = _add_protect_camera()
+    body = client.get(f"/api/v1/cameras/{cam}/stream-status").json()
+    assert _live_fields(body) == _INACTIVE
+    assert body["effective_config"]["enabled"] is False
+
+
+def test_stream_status_enabled_but_no_reader_is_inactive(stream_enabled):
+    _, cam = _add_protect_camera()
+    body = client.get(f"/api/v1/cameras/{cam}/stream-status").json()
+    assert _live_fields(body) == _INACTIVE
+    assert body["effective_config"]["enabled"] is True
+
+
+def test_stream_status_active_maps_live_fields(stream_enabled, monkeypatch):
+    _, cam = _add_protect_camera(stream_config=json.dumps({"ring_enabled": True}))
+    live = CameraStreamLiveStatus(
+        active=True, connected=True, channel="low", measured_fps=14.98, ring_active=True,
+        ring_channel="high", ring_depth_seconds=9.6, ring_bytes=7_340_032, reconnect_count=3,
+        last_error="timeout",
+    )
+    seen = []
+    monkeypatch.setattr(ProtectStreamManager, "get_status", lambda self, cid: seen.append(cid) or live)
+    body = client.get(f"/api/v1/cameras/{cam}/stream-status").json()
+    assert seen == [cam]
+    assert _live_fields(body) == {
+        "active": True, "connected": True, "channel": "low", "measured_fps": 14.98,
+        "ring_depth_seconds": 9.6, "reconnect_count": 3, "last_error": "timeout",
+        "ring_active": True, "ring_channel": "high", "ring_bytes": 7_340_032,
+    }
+    assert body["effective_config"]["ring_enabled"] is True
+
+
+def test_stream_status_real_manager_reports_sanitized_error(stream_enabled):
+    """A reader whose URL cannot be resolved shows up active, disconnected,
+    with a fixed error code and no URL anywhere in the response."""
+    import asyncio
+    import time as _time
+
+    _, cam = _add_protect_camera()
+    mgr = ProtectStreamManager()
+    want = DesiredCameraStream(
+        camera_id=cam, detector_channel="low", sample_fps=1.0, mode="motion_gated",
+        ring_enabled=True, ring_seconds=10, vlm_frames=1, vlm_window_seconds=1.0, frame_max_side=1280,
+    )
+    mgr.configure(loader=lambda cid: {cam: want}, url_provider=lambda cid, ch: None)
+    asyncio.run(mgr.reconcile())
+    deadline = _time.time() + 5
+    while _time.time() < deadline and mgr.get_status(cam).last_error is None:
+        _time.sleep(0.02)
+    r = client.get(f"/api/v1/cameras/{cam}/stream-status")
+    body = r.json()
+    assert body["active"] is True and body["connected"] is False
+    assert body["channel"] == "low"
+    assert body["ring_active"] is True and body["ring_channel"] == "high"
+    assert body["ring_bytes"] == 0 and body["ring_depth_seconds"] == 0.0
+    assert body["last_error"] == "stream_url_unavailable"
+    assert "rtsp" not in r.text.lower()
+
+
+def test_camera_put_requests_reconcile_for_that_camera(monkeypatch):
+    calls = []
+    monkeypatch.setattr(ProtectStreamManager, "request_reconcile", lambda self, cid=None: calls.append(cid))
+    _, cam = _add_protect_camera()
+    with patch("app.api.v1.cameras.camera_service"):
+        r = client.put(f"/api/v1/cameras/{cam}", json={"stream_config": {"ring_enabled": True}})
+    assert r.status_code == 200, r.text
+    assert calls == [cam]
+
+
+def test_protect_stream_config_put_requests_reconcile(monkeypatch, _mock_protect_cache):
+    calls = []
+    monkeypatch.setattr(ProtectStreamManager, "request_reconcile", lambda self, cid=None: calls.append(cid))
+    ctrl, cam = _add_protect_camera()
+    r = client.put(
+        f"/api/v1/protect/controllers/{ctrl}/cameras/protect-cam-1/stream-config",
+        json={"stream_config": {"stream_channel": "medium"}},
+    )
+    assert r.status_code == 200, r.text
+    assert calls == [cam]
+
+
+def test_system_settings_stream_change_requests_full_reconcile(monkeypatch):
+    calls = []
+    monkeypatch.setattr(ProtectStreamManager, "request_reconcile", lambda self, cid=None: calls.append(cid))
+    r = client.put("/api/v1/system/settings", json={"protect_ring_seconds": 5})
+    assert r.status_code == 200, r.text
+    assert calls == [None]
+    calls.clear()
+    r = client.put("/api/v1/system/settings", json={"system_name": "unchanged-stream"})
+    assert r.status_code == 200, r.text
+    assert calls == []
+
+
+def test_request_reconcile_is_noop_while_disabled():
+    """The real hook is safe to call from every route: disabled means no task."""
+    _, cam = _add_protect_camera()
+    with patch("app.api.v1.cameras.camera_service"):
+        r = client.put(f"/api/v1/cameras/{cam}", json={"stream_config": {"vlm_frames": 2}})
+    assert r.status_code == 200
+    mgr = ProtectStreamManager()
+    assert mgr._pending is None and mgr._cameras == {}

@@ -205,3 +205,23 @@ def test_anonymous_stream_config_routes_are_rejected(api_client, stream_targets)
     assert api_client.get(paths["protect_get"]).status_code == 401
     assert api_client.put(paths["camera_put"], json={"stream_config": {"vlm_frames": 4}}).status_code == 401
     assert api_client.put(paths["protect_put"], json={"stream_config": {"vlm_frames": 4}}).status_code == 401
+
+
+@pytest.mark.real_auth_middleware
+def test_viewer_reads_live_stream_status_and_anonymous_cannot(api_client, stream_targets, viewer_bearer, monkeypatch):
+    """#691 PR2: live stream-status is readable by any signed-in role and
+    still requires authentication."""
+    from app.core.config import settings
+    from app.services.protect_stream_manager import CameraStreamLiveStatus, ProtectStreamManager
+
+    app.dependency_overrides.pop(get_current_user, None)
+    monkeypatch.setattr(settings, "PROTECT_STREAM_ENABLED", True)
+    monkeypatch.setattr(
+        ProtectStreamManager, "get_status",
+        lambda self, cid: CameraStreamLiveStatus(active=True, connected=True, channel="low", measured_fps=15.0),
+    )
+    path = _stream_paths(stream_targets)["camera_status"]
+    assert api_client.get(path).status_code == 401
+    r = api_client.get(path, headers=viewer_bearer)
+    assert r.status_code == 200, r.text
+    assert r.json()["active"] is True and r.json()["connected"] is True

@@ -1920,6 +1920,12 @@ async def update_settings(
                     _set_setting_in_db(db, provider_key, api_key)
                     logger.info(f"Saved API key for provider: {provider_key}")
 
+        # #691 Phase 3 PR2: stream overrides changed -> reconcile every Protect
+        # camera's readers (no-op while PROTECT_STREAM_ENABLED is false).
+        if STREAM_OVERRIDE_FIELDS & settings_update.model_fields_set:
+            from app.services.protect_stream_manager import get_protect_stream_manager
+            get_protect_stream_manager().request_reconcile()
+
         # Return complete updated settings
         return await get_settings(db)
 

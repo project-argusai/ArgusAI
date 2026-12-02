@@ -5,6 +5,8 @@ from datetime import datetime
 from app.schemas.types import UTCDateTime
 import json
 
+from app.schemas.stream_config import CameraStreamConfig
+
 
 class CameraBase(BaseModel):
     """Base camera schema with common fields"""
@@ -51,6 +53,25 @@ class CameraCreate(CameraBase):
     audio_enabled: bool = Field(default=False, description="Whether audio stream extraction is enabled")
     audio_event_types: Optional[Any] = Field(None, description="JSON array of audio event types to detect: glass_break, gunshot, scream, doorbell")
     audio_threshold: Optional[float] = Field(None, ge=0.0, le=1.0, description="Per-camera confidence threshold override (0.0-1.0)")
+    # #691 Phase 3: per-camera Protect stream override (null = inherit global defaults)
+    stream_config: Optional[CameraStreamConfig] = Field(
+        None, description="Per-camera stream overrides; omitted/null fields inherit the global defaults"
+    )
+
+    @field_validator('stream_config', mode='before')
+    @classmethod
+    def parse_stream_config_create(cls, v):
+        """Accept the override as an object or a JSON string (#691 Phase 3)."""
+        if v is None or isinstance(v, CameraStreamConfig):
+            return v
+        if isinstance(v, str):
+            if not v.strip():
+                return None
+            try:
+                return json.loads(v)
+            except json.JSONDecodeError:
+                raise ValueError("stream_config must be a JSON object")
+        return v
 
     @field_validator('audio_event_types', mode='before')
     @classmethod
@@ -133,6 +154,26 @@ class CameraUpdate(BaseModel):
     # Phase 6 (P6-3.3): Per-camera audio event settings
     audio_event_types: Optional[Any] = Field(None, description="JSON array of audio event types to detect: glass_break, gunshot, scream, doorbell")
     audio_threshold: Optional[float] = Field(None, ge=0.0, le=1.0, description="Per-camera confidence threshold override (0.0-1.0)")
+    # #691 Phase 3: per-camera Protect stream override. Send null to clear
+    # the override (inherit everything); send an object to replace it.
+    stream_config: Optional[CameraStreamConfig] = Field(
+        None, description="Per-camera stream overrides (replaces the stored override; null clears it)"
+    )
+
+    @field_validator('stream_config', mode='before')
+    @classmethod
+    def parse_stream_config_update(cls, v):
+        """Accept the override as an object or a JSON string (#691 Phase 3)."""
+        if v is None or isinstance(v, CameraStreamConfig):
+            return v
+        if isinstance(v, str):
+            if not v.strip():
+                return None
+            try:
+                return json.loads(v)
+            except json.JSONDecodeError:
+                raise ValueError("stream_config must be a JSON object")
+        return v
 
     @field_validator('audio_event_types', mode='before')
     @classmethod
@@ -191,6 +232,18 @@ class CameraResponse(CameraBase):
     # Phase 6 (P6-3.3): Per-camera audio event settings
     audio_event_types: Optional[Any] = Field(None, description="JSON array of audio event types to detect")
     audio_threshold: Optional[float] = Field(None, description="Per-camera confidence threshold override (0.0-1.0)")
+    # #691 Phase 3: stored per-camera stream override (null = inherit). The
+    # resolved values are on GET /cameras/{id}/stream-status.
+    stream_config: Optional[CameraStreamConfig] = Field(
+        None, description="Per-camera stream overrides (null = inherit global defaults)"
+    )
+
+    @field_validator('stream_config', mode='before')
+    @classmethod
+    def deserialize_stream_config(cls, v):
+        """Stored JSON text -> override. Unreadable values read as inherit."""
+        from app.services.stream_config import parse_stream_config
+        return parse_stream_config(v)
 
     # Note: password field is intentionally omitted (write-only field)
     # Note: analysis_mode and homekit_stream_quality are inherited from CameraBase

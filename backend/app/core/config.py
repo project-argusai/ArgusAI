@@ -367,6 +367,33 @@ class Settings(BaseSettings):
     # AI_DISABLED_PROVIDERS) so make-based vehicle entity linking works (#755).
     LOCAL_PRIMARY_ESCALATE_VEHICLE_NO_MAKE: bool = True
 
+    # Adjustable UniFi Protect stream (#691 Phase 3). Global defaults; each
+    # camera can override any of them through its nullable ``stream_config``
+    # JSON column (NULL = inherit). Admins can also override the stream/ring/VLM
+    # window defaults at runtime through system settings (settings_protect_*,
+    # settings_vlm_*). PR1 only stores and exposes these values: nothing reads
+    # them at runtime yet, so they change no behaviour until the stream worker
+    # (PR2) lands. PROTECT_STREAM_ENABLED is the master switch for that worker.
+    PROTECT_STREAM_ENABLED: bool = False
+    PROTECT_STREAM_CHANNEL: Literal["low", "medium", "high"] = "low"
+    PROTECT_STREAM_SAMPLE_FPS: float = Field(default=1.0, ge=0.5, le=2.0)
+    # continuous = run the Low motion/detector loop all the time; it never
+    # turns into timer-driven VLM calls (VLM calls stay detection-triggered).
+    PROTECT_STREAM_MODE: Literal["motion_gated", "continuous"] = "motion_gated"
+    # High-channel compressed packet ring for detection-time key frames.
+    PROTECT_RING_ENABLED: bool = False
+    PROTECT_RING_SECONDS: int = Field(default=10, ge=2, le=30)
+    # Frames per VLM call taken from the ring around the detection time.
+    VLM_WINDOW_SECONDS: float = Field(default=1.0, ge=0.5, le=10.0)
+    VLM_FRAMES: int = Field(default=1, ge=1, le=8)
+    # Long side of the stored detection-time key frame (replaces 320x180 thumbs).
+    VLM_FRAME_MAX_SIDE: int = Field(default=1280, ge=320, le=2048)
+    # Structured-output mode for the OpenAI-compatible local server.
+    LOCAL_VLM_RESPONSE_FORMAT: Literal["json_object", "json_schema"] = "json_object"
+    # Hard cap on images per local VLM request; an effective vlm_frames above
+    # this is clamped down to it.
+    LOCAL_VLM_MAX_FRAMES: int = Field(default=8, ge=1, le=8)
+
     # Night vehicle identification. Each part can be turned off on its own.
     # Low-light handling: detect dark / IR / grayscale frames, enhance them
     # before the local model sees them, tell the model not to guess colour,

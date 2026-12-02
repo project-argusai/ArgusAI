@@ -237,6 +237,34 @@ class SettingsService:
             return default
         return parsed
 
+    def get_stream_config_overrides(self) -> dict:
+        """Admin overrides of the global Protect stream defaults (#691 Phase 3).
+
+        Returns ``{effective_field: value}`` for each ``settings_protect_*`` /
+        ``settings_vlm_*`` key that is set and valid. Unset keys are omitted
+        (the ``.env`` / declared default applies); invalid values are skipped
+        with a warning so a bad row never reaches the stream worker.
+        """
+        from pydantic import ValidationError
+
+        from app.schemas.stream_config import CameraStreamConfig
+        from app.services.stream_config import SYSTEM_SETTING_KEYS
+
+        overrides: dict = {}
+        for field, key in SYSTEM_SETTING_KEYS.items():
+            raw = self.get_setting(key)
+            if raw is None or str(raw).strip() == "":
+                continue
+            try:
+                parsed = CameraStreamConfig.model_validate({field: raw})
+            except ValidationError:
+                logger.warning("%s=%r is invalid; using the global default", key, raw)
+                continue
+            value = getattr(parsed, field)
+            if value is not None:
+                overrides[field] = value
+        return overrides
+
     def set_setting(self, key: str, value: str) -> None:
         """
         Set a setting value.

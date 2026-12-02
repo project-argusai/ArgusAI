@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 from app.schemas.types import UTCDateTime
 import uuid
 
+from app.schemas.stream_config import CameraStreamConfig, EffectiveStreamConfig
+
 
 class ProtectControllerBase(BaseModel):
     """Base schema with common fields"""
@@ -229,6 +231,11 @@ class ProtectDiscoveredCamera(BaseModel):
         default=None,
         description="AI analysis mode for this camera (Story P3-3.3)"
     )
+    # #691 Phase 3: stored per-camera stream override (enabled cameras only)
+    stream_config: Optional[CameraStreamConfig] = Field(
+        default=None,
+        description="Per-camera stream overrides (null = inherit global defaults)"
+    )
 
     model_config = {
         "json_schema_extra": {
@@ -427,6 +434,46 @@ class ProtectCameraFiltersResponse(BaseModel):
     """Response for camera filters endpoint (Story P2-2.3, AC7)"""
 
     data: ProtectCameraFiltersData
+    meta: MetaResponse
+
+
+# #691 Phase 3: Per-camera Protect stream configuration
+
+class ProtectCameraStreamConfigRequest(BaseModel):
+    """Request body for PUT .../cameras/{camera_id}/stream-config.
+
+    ``stream_config`` replaces the camera's stored override. ``null`` or ``{}``
+    clears it so the camera inherits every global default.
+    """
+
+    stream_config: Optional[CameraStreamConfig] = Field(
+        ..., description="Per-camera stream overrides, or null to inherit everything"
+    )
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {"stream_config": {"ring_enabled": True, "vlm_frames": 4}},
+                {"stream_config": None},
+            ]
+        }
+    }
+
+
+class ProtectCameraStreamConfigData(BaseModel):
+    """Stored override plus the resolved configuration for one Protect camera."""
+
+    camera_id: str = Field(..., description="Database camera ID")
+    protect_camera_id: str = Field(..., description="Native Protect camera ID")
+    name: str = Field(..., description="Camera name")
+    stream_config: Optional[CameraStreamConfig] = Field(None, description="Stored override (null = inherit)")
+    effective_stream_config: EffectiveStreamConfig
+
+
+class ProtectCameraStreamConfigResponse(BaseModel):
+    """Response for the Protect camera stream-config endpoints."""
+
+    data: ProtectCameraStreamConfigData
     meta: MetaResponse
 
 

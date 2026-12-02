@@ -227,3 +227,8 @@ def test_settings_service_reads_valid_stream_overrides(db_session):
     eff = resolve_stream_config(None, _settings(), db=db_session)
     assert eff.stream_channel == "medium" and eff.sources["stream_channel"] == "system"
     assert eff.vlm_frames == 1 and eff.sources["vlm_frames"] == "env"
+
+
+def test_serialize_malformed_json_raises_value_error():
+    with pytest.raises(ValueError, match="JSON object"):
+        serialize_stream_config("{not json")

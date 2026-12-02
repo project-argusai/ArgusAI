@@ -77,8 +77,8 @@ def _add_camera(**overrides) -> str:
         camera = Camera(
             name=overrides.pop("name", f"cam-{uuid.uuid4().hex[:6]}"),
             type="rtsp",
-            rtsp_url="rtsp://camera.invalid:554/stream",
-            is_enabled=False,
+            rtsp_url=overrides.pop("rtsp_url", "rtsp://camera.invalid:554/stream"),
+            is_enabled=overrides.pop("is_enabled", False),
             **overrides,
         )
         db.add(camera)
@@ -203,6 +203,24 @@ def test_create_camera_invalid_stream_config_is_422():
     assert r.status_code == 422
 
 
+
+@patch("app.api.v1.cameras.camera_service")
+def test_updating_or_clearing_stream_config_does_not_restart_enabled_camera(mock_service):
+    """L2: stream_config is stored only; an enabled camera is not restarted."""
+    cam = _add_camera(is_enabled=True)
+    r = client.put(f"/api/v1/cameras/{cam}", json={"stream_config": {"vlm_frames": 4}})
+    assert r.status_code == 200, r.text
+    assert json.loads(_stored(cam)) == {"vlm_frames": 4}
+    mock_service.stop_camera.assert_not_called()
+    mock_service.start_camera.assert_not_called()
+
+    r = client.put(f"/api/v1/cameras/{cam}", json={"stream_config": None})
+    assert r.status_code == 200, r.text
+    assert _stored(cam) is None
+    mock_service.stop_camera.assert_not_called()
+    mock_service.start_camera.assert_not_called()
+
+
 # --- stream-status -----------------------------------------------------------
 
 def test_stream_status_inactive_stub_with_inherited_config():
@@ -276,6 +294,83 @@ def test_system_settings_round_trip_and_precedence():
 ])
 def test_system_settings_invalid_stream_values_are_422(bad):
     assert client.put("/api/v1/system/settings", json=bad).status_code == 422
+
+
+
+def test_system_settings_explicit_null_clears_override():
+    """Explicit null deletes a stream override; an omitted field is left alone."""
+    all_overrides = {
+        "protect_stream_channel": "medium",
+        "protect_stream_sample_fps": 1.5,
+        "protect_stream_mode": "continuous",
+        "protect_ring_enabled": True,
+        "protect_ring_seconds": 15,
+        "vlm_frames": 4,
+        "vlm_window_seconds": 2.0,
+    }
+    r = client.put("/api/v1/system/settings", json=all_overrides)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    for key, value in all_overrides.items():
+        assert body[key] == value
+
+    # Omitting the fields (and setting an unrelated one) must leave them set.
+    r = client.put("/api/v1/system/settings", json={"subject_crop_count": 2})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    for key, value in all_overrides.items():
+        assert body[key] == value, key
+
+    # Explicit null on one field deletes only that row.
+    r = client.put("/api/v1/system/settings", json={"vlm_frames": None})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["vlm_frames"] is None
+    assert body["protect_ring_seconds"] == 15
+    assert body["protect_stream_sample_fps"] == 1.5
+
+    db = TestingSessionLocal()
+    try:
+        keys = {
+            row.key
+            for row in db.query(SystemSetting).filter(
+                SystemSetting.key.in_([
+                    "settings_vlm_frames",
+                    "settings_protect_ring_seconds",
+                    "settings_protect_stream_sample_fps",
+                ])
+            )
+        }
+    finally:
+        db.close()
+    assert "settings_vlm_frames" not in keys
+    assert "settings_protect_ring_seconds" in keys
+
+    cam = _add_camera()
+    eff = client.get(f"/api/v1/cameras/{cam}/stream-status").json()["effective_config"]
+    assert (eff["vlm_frames"], eff["sources"]["vlm_frames"]) == (1, "env")
+    assert (eff["ring_seconds"], eff["sources"]["ring_seconds"]) == (15, "system")
+    assert (eff["sample_fps"], eff["sources"]["sample_fps"]) == (1.5, "system")
+
+    # Clearing the rest reverts GET and resolution to the .env defaults.
+    r = client.put("/api/v1/system/settings", json={
+        "protect_stream_channel": None,
+        "protect_stream_sample_fps": None,
+        "protect_stream_mode": None,
+        "protect_ring_enabled": None,
+        "protect_ring_seconds": None,
+        "vlm_window_seconds": None,
+    })
+    assert r.status_code == 200, r.text
+    body = r.json()
+    for key in all_overrides:
+        assert body[key] is None, key
+
+    eff = client.get(f"/api/v1/cameras/{cam}/stream-status").json()["effective_config"]
+    assert eff["vlm_frames"] == 1
+    assert eff["ring_seconds"] == 10
+    assert eff["sample_fps"] == 1.0
+    assert set(eff["sources"].values()) == {"env"}
 
 
 # --- Protect camera parity ---------------------------------------------------

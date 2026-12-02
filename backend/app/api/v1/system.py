@@ -1654,6 +1654,19 @@ def _get_setting_from_db(db: Session, key: str, default: any = None) -> any:
     return setting.value if setting else default
 
 
+def _delete_setting_in_db(db: Session, key: str) -> None:
+    """Remove a stored system setting so the .env / declared default applies.
+
+    A missing row is a no-op. Used when an admin explicitly sends ``null`` for
+    one of the clearable Protect stream override fields.
+    """
+    setting = db.query(SystemSetting).filter(SystemSetting.key == key).first()
+    if setting is None:
+        return
+    db.delete(setting)
+    db.commit()
+
+
 def _set_setting_in_db(db: Session, key: str, value: any):
     """Set a single setting value in database, encrypting sensitive values"""
     # Convert to string if needed
@@ -1779,6 +1792,11 @@ async def update_settings(
 
     Accepts partial updates - only provided fields will be updated.
     Automatically handles type conversion and validation.
+    For the Protect stream override fields (protect_stream_channel,
+    protect_stream_sample_fps, protect_stream_mode, protect_ring_enabled,
+    protect_ring_seconds, vlm_frames, vlm_window_seconds), an explicit
+    null deletes the stored override so the .env / declared default applies.
+    Omitted fields are left unchanged.
 
     **Request Body:**
     ```json
@@ -1832,6 +1850,26 @@ async def update_settings(
             'vehicle_match_threshold',
             'auto_create_vehicles',
         }
+
+        # #691 Phase 3: the 7 Protect stream overrides are optional and default
+        # to "unset" (the .env value). An omitted field is left alone; an
+        # explicit null deletes the stored row so GET returns null again.
+        STREAM_OVERRIDE_FIELDS = {
+            "protect_stream_channel",
+            "protect_stream_sample_fps",
+            "protect_stream_mode",
+            "protect_ring_enabled",
+            "protect_ring_seconds",
+            "vlm_frames",
+            "vlm_window_seconds",
+        }
+        for field_name in STREAM_OVERRIDE_FIELDS:
+            if (
+                field_name in settings_update.model_fields_set
+                and getattr(settings_update, field_name) is None
+            ):
+                _delete_setting_in_db(db, f"{SETTINGS_PREFIX}{field_name}")
+                logger.info("Cleared stream setting override: %s", field_name)
 
         for field_name, value in update_data.items():
             if value is not None:  # Only update non-None values

@@ -88,7 +88,13 @@ def serialize_stream_config(value: Any) -> Optional[str]:
         cfg = value
     else:
         if isinstance(value, str):
-            value = json.loads(value) if value.strip() else {}
+            if not value.strip():
+                value = {}
+            else:
+                try:
+                    value = json.loads(value)
+                except json.JSONDecodeError as exc:
+                    raise ValueError("stream_config must be a JSON object") from exc
         cfg = CameraStreamConfig.model_validate(value)
     overrides = cfg.overrides()
     if not overrides:

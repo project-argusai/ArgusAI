@@ -5,6 +5,7 @@ model server, the ArgusAI database, or a camera.
 """
 import asyncio
 import importlib
+import io
 import json
 import sys
 from pathlib import Path
@@ -277,13 +278,15 @@ class TestCli:
     def test_burst_defaults_unchanged(self, bench):
         a = bench.vlm_burst_bench.build_parser().parse_args(["--images", "x"])
         assert (a.backend, a.process_name, a.frames, a.response_format) == ("ollama", "ollama", 1, "auto")
+        assert a.max_side == 1024
         assert a.base_url == "http://127.0.0.1:11434"
 
     def test_burst_flags(self, bench):
         a = bench.vlm_burst_bench.build_parser().parse_args(
             ["--images", "x", "--backend", "openai", "--base-url", "http://127.0.0.1:8081/v1",
-             "--process-name", "mlx_vlm", "--frames", "4", "--response-format", "json_schema"])
+             "--process-name", "mlx_vlm", "--frames", "4", "--response-format", "json_schema", "--max-side", "512"])
         assert (a.backend, a.process_name, a.frames, a.response_format) == ("openai", "mlx_vlm", 4, "json_schema")
+        assert a.max_side == 512
 
     def test_legacy_ollama_flag_is_alias(self, bench):
         a = bench.vlm_burst_bench.build_parser().parse_args(["--images", "x", "--ollama", "http://h.test:1"])
@@ -411,12 +414,13 @@ class TestBurstOpenAI:
         assert out["prompt_tokens_total"] == 400 and out["completion_tokens_total"] == 40
         assert out["truncated"] == 1  # request #3 overall is a burst request (warm-up is #1)
         assert out["process_rss_peak_mb"] == 1234
+        assert out["max_side"] == 1024
         assert names and set(names) == {"mlx_vlm"}
 
     def test_multi_frame_sends_n_images(self, bench, tmp_path, monkeypatch):
         _, calls, _ = self._run(bench, tmp_path, monkeypatch, lambda n: _openai_reply("x"),
                                 ["--backend", "openai", "--base-url", "http://m.test:8081", "--burst", "2",
-                                 "--frames", "3", "--response-format", "json_object"])
+                                 "--frames", "3", "--response-format", "json_object", "--max-side", "32"])
         for _, body in calls:
             parts = body["messages"][-1]["content"]
             assert [p["type"] for p in parts] == ["text", "image_url", "image_url", "image_url"]
@@ -424,6 +428,11 @@ class TestBurstOpenAI:
         # consecutive frames differ within a request
         urls = [p["image_url"]["url"] for p in calls[1][1]["messages"][-1]["content"][1:]]
         assert len(set(urls)) == 3
+        # --max-side is applied to every image before sending
+        import base64 as _b64
+        for u in urls:
+            img = Image.open(io.BytesIO(_b64.b64decode(u.split(",", 1)[1])))
+            assert max(img.size) <= 32
 
     def test_errors_are_counted_not_fatal(self, bench, tmp_path, monkeypatch):
         def handler(n):

@@ -54,7 +54,7 @@ async def main(a):
     imgs = sorted(Path(a.images).glob("*.jpg"))
     if not imgs:
         raise SystemExit("no .jpg images found in --images")
-    b64s = [downscale_image_base64(base64.b64encode(p.read_bytes()).decode(), 1024) for p in imgs]
+    b64s = [downscale_image_base64(base64.b64encode(p.read_bytes()).decode(), a.max_side) for p in imgs]
     await asyncio.to_thread(call, a.backend, base, a.model, pick_frames(b64s, 0, a.frames), fmt)  # warm
     swap0 = psutil.swap_memory().used
     peak = {"rss": 0.0, "sys_used_pct": 0.0}
@@ -92,7 +92,7 @@ async def main(a):
     stop = True
     await s
     emit("vlm_burst", {"backend": a.backend, "model": a.model, "prompt": a.prompt, "response_format": fmt,
-                       "frames": a.frames, "process_name": a.process_name,
+                       "frames": a.frames, "max_side": a.max_side, "process_name": a.process_name,
                        "burst": a.burst, "completed": len(svc), "errors": errors,
                        "aborted_unhealthy": aborted,
                        "queue_wait_s": summary(waits), "service_s": summary(svc), "end_to_end_s": summary(e2e),
@@ -119,6 +119,7 @@ def build_parser():
     p.add_argument("--process-name", default="ollama",
                    help="substring matched against process name/argv for RSS sampling (e.g. mlx_vlm)")
     p.add_argument("--frames", type=int, default=1, help="images per request (multi-frame when > 1)")
+    p.add_argument("--max-side", type=int, default=1024, help="downscale each image so its long side is <= this")
     p.add_argument("--response-format", choices=RESPONSE_FORMATS, default="auto",
                    help="auto: json_object for --prompt production, none for short")
     return p
@@ -128,4 +129,6 @@ if __name__ == "__main__":
     args = build_parser().parse_args()
     if args.frames < 1:
         raise SystemExit("--frames must be >= 1")
+    if args.max_side < 64:
+        raise SystemExit("--max-side must be >= 64")
     asyncio.run(main(args))

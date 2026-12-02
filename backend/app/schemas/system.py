@@ -268,6 +268,32 @@ Keep the summary concise (2-3 paragraphs).""",
         description="Skip a subject crop when its shortest side would be under this many native pixels (default 160). Tiny crops are not upscaled."
     )
 
+    # #691 Phase 3: admin overrides of the global Protect stream defaults.
+    # None = not overridden (the .env / declared default applies). Cameras can
+    # override these again per camera with stream_config. Stored only for now;
+    # the stream worker that reads them is a later change.
+    protect_stream_channel: Optional[Literal['low', 'medium', 'high']] = Field(
+        default=None, description="Protect RTSPS channel for the detector loop (unset = PROTECT_STREAM_CHANNEL)"
+    )
+    protect_stream_sample_fps: Optional[float] = Field(
+        default=None, ge=0.5, le=2.0, description="Decoded frames per second, 0.5-2.0 (unset = PROTECT_STREAM_SAMPLE_FPS)"
+    )
+    protect_stream_mode: Optional[Literal['motion_gated', 'continuous']] = Field(
+        default=None, description="motion_gated or continuous Low detector loop (unset = PROTECT_STREAM_MODE)"
+    )
+    protect_ring_enabled: Optional[bool] = Field(
+        default=None, description="High-channel packet ring for detection-time frames (unset = PROTECT_RING_ENABLED)"
+    )
+    protect_ring_seconds: Optional[int] = Field(
+        default=None, ge=2, le=30, description="Ring depth in seconds, 2-30 (unset = PROTECT_RING_SECONDS)"
+    )
+    vlm_frames: Optional[int] = Field(
+        default=None, ge=1, le=8, description="Frames per VLM call, 1-8 (unset = VLM_FRAMES)"
+    )
+    vlm_window_seconds: Optional[float] = Field(
+        default=None, ge=0.5, le=10.0, description="Detection window for VLM frames, 0.5-10 s (unset = VLM_WINDOW_SECONDS)"
+    )
+
     class Config:
         json_schema_extra = {
             "example": {
@@ -452,6 +478,23 @@ class SystemSettingsUpdate(BaseModel):
     )
     subject_crop_min_side_px: Optional[int] = Field(
         None, ge=0, le=4096, description="Minimum native crop side in pixels (default 160). Smaller boxes stay full-frame."
+    )
+
+    # #691 Phase 3: Protect stream default overrides (see SystemSettings).
+    protect_stream_channel: Optional[Literal['low', 'medium', 'high']] = Field(
+        None, description="Protect RTSPS channel for the detector loop"
+    )
+    protect_stream_sample_fps: Optional[float] = Field(
+        None, ge=0.5, le=2.0, description="Decoded frames per second (0.5-2.0)"
+    )
+    protect_stream_mode: Optional[Literal['motion_gated', 'continuous']] = Field(
+        None, description="motion_gated or continuous (Low detector loop only; never timer-driven VLM)"
+    )
+    protect_ring_enabled: Optional[bool] = Field(None, description="High-channel packet ring on by default")
+    protect_ring_seconds: Optional[int] = Field(None, ge=2, le=30, description="Ring depth in seconds (2-30)")
+    vlm_frames: Optional[int] = Field(None, ge=1, le=8, description="Frames per VLM call (1-8)")
+    vlm_window_seconds: Optional[float] = Field(
+        None, ge=0.5, le=10.0, description="Detection window for VLM frames (0.5-10 s)"
     )
 
     # Story P11-1.1: Cloudflare Tunnel Settings

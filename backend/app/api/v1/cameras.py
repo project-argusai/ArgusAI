@@ -43,6 +43,8 @@ from app.schemas.camera import (
     StreamInfoResponse, StreamSnapshotResponse, StreamMetricsResponse,
     StreamQualityOption, StreamWebSocketMessage, StreamWebSocketResponse
 )
+from app.schemas.stream_config import StreamStatusResponse  # #691 Phase 3
+from app.services.stream_config import resolve_stream_config, serialize_stream_config
 from app.schemas.motion import (
     MotionConfigUpdate, MotionConfigResponse, MotionTestRequest, MotionTestResponse,
     DetectionZone, DetectionSchedule
@@ -125,6 +127,8 @@ def create_camera(
             audio_enabled=camera_data.audio_enabled,
             audio_event_types=camera_data.audio_event_types,
             audio_threshold=camera_data.audio_threshold,
+            # #691 Phase 3: per-camera stream override (NULL = inherit)
+            stream_config=serialize_stream_config(camera_data.stream_config),
         )
 
         # Save to database
@@ -514,6 +518,11 @@ async def update_camera(
                     }
                 )
 
+        # #691 Phase 3: store only the overridden stream fields; null or an
+        # empty object clears the override. Stored only: nothing restarts.
+        if 'stream_config' in update_data:
+            update_data['stream_config'] = serialize_stream_config(update_data['stream_config'])
+
         for field, value in update_data.items():
             setattr(camera, field, value)
 
@@ -556,6 +565,45 @@ async def update_camera(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to update camera"
         )
+
+
+@router.get("/{camera_id}/stream-status", response_model=StreamStatusResponse)
+def get_camera_stream_status(
+    camera_id: CameraUUID,
+    db: Session = Depends(get_db)
+):
+    """
+    Protect stream status and resolved stream configuration (#691 Phase 3).
+
+    ``effective_config`` merges the camera's ``stream_config`` override over
+    the admin system-setting overrides and the global defaults, and
+    ``effective_config.sources`` says where each value came from.
+
+    No stream worker exists yet (PR1 stores configuration only), so the live
+    fields always read inactive: ``connected`` false, zero fps, ring depth and
+    reconnects. PR2 wires real metrics into this response.
+
+    Raises:
+        404: Camera not found
+    """
+    camera = db.query(Camera).filter(Camera.id == str(camera_id)).first()
+    if not camera:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Camera {camera_id} not found"
+        )
+    effective = resolve_stream_config(camera, db=db)
+    return StreamStatusResponse(
+        camera_id=str(camera.id),
+        active=False,
+        connected=False,
+        channel=None,
+        measured_fps=0.0,
+        ring_depth_seconds=0.0,
+        reconnect_count=0,
+        last_error=None,
+        effective_config=effective,
+    )
 
 
 @router.delete("/{camera_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=_REQUIRE_ADMIN)

@@ -42,6 +42,7 @@ class Camera(Base):
             - video_native: Best quality, highest cost - sends video directly to AI
         audio_enabled: Whether audio stream extraction is enabled (Phase 6)
         audio_codec: Detected audio codec from RTSP stream ('aac', 'pcmu', 'opus', etc.) (Phase 6)
+        stream_config: JSON object of per-camera Protect stream overrides (#691 Phase 3, nullable = inherit)
         homekit_stream_quality: HomeKit streaming quality - 'low', 'medium', or 'high' (Phase 7)
             - low: 640x480, 15fps, 500kbps
             - medium: 1280x720, 25fps, 1500kbps
@@ -89,6 +90,9 @@ class Camera(Base):
     # Phase 6 (P6-3.3): Per-camera audio event settings
     audio_event_types = Column(Text, nullable=True)  # JSON array: ["glass_break", "gunshot", "scream", "doorbell"]
     audio_threshold = Column(Float, nullable=True)  # Per-camera threshold override (0.0-1.0), null = use global
+    # #691 Phase 3: per-camera Protect stream override (JSON CameraStreamConfig).
+    # NULL = inherit the global defaults; only overridden keys are stored.
+    stream_config = Column(Text, nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
     updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
 

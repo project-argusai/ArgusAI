@@ -64,12 +64,20 @@ from app.schemas.protect import (
     ProtectCameraFiltersRequest,
     ProtectCameraFiltersData,
     ProtectCameraFiltersResponse,
+    ProtectCameraStreamConfigRequest,
+    ProtectCameraStreamConfigData,
+    ProtectCameraStreamConfigResponse,
     MetaResponse,
     TestClipDownloadRequest,
     TestClipDownloadResponse,
 )
 from app.services.protect_service import ProtectService
 from app.services.service_container import container
+from app.services.stream_config import (  # #691 Phase 3
+    parse_stream_config,
+    resolve_stream_config,
+    serialize_stream_config,
+)
 from pathlib import Path
 from typing import Optional
 
@@ -796,6 +804,7 @@ async def discover_cameras(
         # Story P3-3.3: Include camera_id and analysis_mode for enabled cameras
         camera_id = str(camera_record.id) if camera_record else None
         analysis_mode = camera_record.analysis_mode if camera_record else None
+        stream_config = parse_stream_config(camera_record.stream_config) if camera_record else None
 
         response_cameras.append(ProtectDiscoveredCamera(
             protect_camera_id=camera.protect_camera_id,
@@ -809,7 +818,8 @@ async def discover_cameras(
             smart_detection_types=smart_detection_types,
             is_new=is_new,
             camera_id=camera_id,
-            analysis_mode=analysis_mode
+            analysis_mode=analysis_mode,
+            stream_config=stream_config,
         ))
 
     # Check if we should return 503 (no cameras and no cache due to not connected)
@@ -1162,6 +1172,98 @@ async def update_camera_filters(
         ),
         meta=create_meta()
     )
+
+
+# #691 Phase 3: Per-camera Protect stream configuration
+
+def _get_enabled_protect_camera(db: Session, controller_id: str, camera_id: str) -> Camera:
+    controller = db.query(ProtectController).filter(ProtectController.id == controller_id).first()
+    if not controller:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Controller with id '{controller_id}' not found"
+        )
+    camera = db.query(Camera).filter(
+        Camera.protect_controller_id == controller_id,
+        Camera.protect_camera_id == camera_id
+    ).first()
+    if not camera:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Camera with id '{camera_id}' not found or not enabled"
+        )
+    return camera
+
+
+def _stream_config_response(db: Session, camera: Camera, protect_camera_id: str) -> ProtectCameraStreamConfigResponse:
+    return ProtectCameraStreamConfigResponse(
+        data=ProtectCameraStreamConfigData(
+            camera_id=str(camera.id),
+            protect_camera_id=protect_camera_id,
+            name=camera.name,
+            stream_config=parse_stream_config(camera.stream_config),
+            effective_stream_config=resolve_stream_config(camera, db=db),
+        ),
+        meta=create_meta()
+    )
+
+
+@router.get(
+    "/controllers/{controller_id}/cameras/{camera_id}/stream-config",
+    response_model=ProtectCameraStreamConfigResponse)
+async def get_camera_stream_config(
+    controller_id: str,
+    camera_id: str,
+    db: Session = Depends(get_db)
+):
+    """
+    Stored stream override and resolved stream configuration for an enabled
+    Protect camera (#691 Phase 3). ``camera_id`` is the Protect camera ID.
+
+    Raises:
+        404: Controller or camera not found
+    """
+    camera = _get_enabled_protect_camera(db, controller_id, camera_id)
+    return _stream_config_response(db, camera, camera_id)
+
+
+@router.put(
+    "/controllers/{controller_id}/cameras/{camera_id}/stream-config",
+    response_model=ProtectCameraStreamConfigResponse,
+    dependencies=_REQUIRE_ADMIN)
+async def update_camera_stream_config(
+    controller_id: str,
+    camera_id: str,
+    request: ProtectCameraStreamConfigRequest,
+    db: Session = Depends(get_db)
+):
+    """
+    Replace the per-camera stream override for an enabled Protect camera
+    (#691 Phase 3). ``null`` or ``{}`` clears it (inherit global defaults).
+
+    Configuration only: no stream worker reads it yet, so nothing restarts.
+
+    Raises:
+        404: Controller or camera not found
+        422: Unknown field or value out of range
+    """
+    camera = _get_enabled_protect_camera(db, controller_id, camera_id)
+    camera.stream_config = serialize_stream_config(request.stream_config)
+    db.commit()
+    db.refresh(camera)
+
+    logger.info(
+        "Updated stream config for Protect camera",
+        extra={
+            "event_type": "protect_camera_stream_config_update",
+            "controller_id": controller_id,
+            "camera_id": camera.id,
+            "overridden_fields": sorted(request.stream_config.overrides()) if request.stream_config else [],
+        }
+    )
+
+    container.protect_service.clear_camera_cache(controller_id)
+    return _stream_config_response(db, camera, camera_id)
 
 
 # Story P3-1.5: Test Clip Download Endpoint

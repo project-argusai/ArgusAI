@@ -9,6 +9,8 @@ import { useRouter } from 'next/navigation';
 import { ArrowLeft, Trash2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { CameraForm } from '@/components/cameras/CameraForm';
+import { CameraStreamSettings } from '@/components/cameras/CameraStreamSettings';
+import { ErrorBoundary } from '@/components/common/ErrorBoundary';
 import { Loading } from '@/components/common/Loading';
 import { ConfirmDialog } from '@/components/common/ConfirmDialog';
 import { useCameraDetail } from '@/hooks/useCameraDetail';
@@ -159,6 +161,13 @@ export default function EditCameraPage({ params }: EditCameraPageProps) {
           isSubmitting={isSubmitting}
         />
       </div>
+
+      {/* #691 Phase 3: Protect stream status and per-camera overrides */}
+      {camera.source_type === 'protect' && (
+        <ErrorBoundary context="Protect Stream">
+          <CameraStreamSettings camera={camera} className="mt-6" />
+        </ErrorBoundary>
+      )}
 
       {/* Delete confirmation dialog */}
       <ConfirmDialog

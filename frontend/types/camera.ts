@@ -3,6 +3,8 @@
  * Mirrors backend Pydantic schemas from backend/app/schemas/camera.py
  */
 
+import type { CameraStreamConfig } from './stream-config';
+
 /**
  * Camera type literal (legacy field)
  */
@@ -120,6 +122,8 @@ export interface ICamera {
   protect_camera_type?: string | null; // Protect camera type/model (e.g., "G4 Doorbell Pro")
   smart_detection_types?: string[] | null; // JSON array: ["person", "vehicle", "package", "animal"]
   is_doorbell?: boolean; // Whether camera is a doorbell
+  // #691 Phase 3: per-camera Protect stream override (null = inherit all defaults)
+  stream_config?: CameraStreamConfig | null;
   created_at: string; // ISO 8601 datetime
   updated_at: string; // ISO 8601 datetime
 }
@@ -148,6 +152,8 @@ export interface ICameraCreate {
   audio_enabled?: boolean;
   audio_event_types?: string[];
   audio_threshold?: number | null;
+  // #691 Phase 3: per-camera Protect stream override (null/omitted = inherit)
+  stream_config?: CameraStreamConfig | null;
 }
 
 /**
@@ -174,6 +180,9 @@ export interface ICameraUpdate {
   audio_enabled?: boolean;
   audio_event_types?: string[];
   audio_threshold?: number | null;
+  // #691 Phase 3: replaces the stored override; null or {} inherits every default
+  // without restarting capture. Omit to leave it unchanged.
+  stream_config?: CameraStreamConfig | null;
 }
 
 /**

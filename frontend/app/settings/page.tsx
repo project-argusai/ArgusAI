@@ -67,6 +67,7 @@ import { MQTTSettings } from '@/components/settings/MQTTSettings';
 import { HomekitSettings } from '@/components/settings/HomekitSettings';
 import { TunnelSettings } from '@/components/settings/TunnelSettings';
 import { AnomalySettings } from '@/components/settings/AnomalySettings';
+import { ProtectStreamSettings } from '@/components/settings/ProtectStreamSettings';
 import { MotionEventsExport } from '@/components/settings/MotionEventsExport';
 import { PromptRefinementModal } from '@/components/settings/PromptRefinementModal';
 import { CostWarningModal } from '@/components/settings/CostWarningModal';
@@ -1387,6 +1388,11 @@ Keep the summary concise (2-3 paragraphs).`}
                   )}
                 </CardContent>
               </Card>
+
+              {/* #691 Phase 3: global Protect stream defaults */}
+              <ErrorBoundary context="Protect Stream Defaults">
+                <ProtectStreamSettings />
+              </ErrorBoundary>
             </TabsContent>
 
             {/* Integrations Tab - Story P4-2.4, P4-6.1, P11-1.3 */}

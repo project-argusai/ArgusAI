@@ -110,6 +110,11 @@ import type {
   IAPIKeyListItem,
   IAPIKeyUsage,
 } from '@/types/api-key';
+import type {
+  CameraStreamConfig,
+  CameraStreamStatus,
+  ProtectCameraStreamConfigData,
+} from '@/types/stream-config';
 import { describeHttpError } from '@/lib/csrf-error';
 
 // Use empty string for relative URLs when proxying through Next.js rewrites
@@ -136,6 +141,7 @@ export interface ProtectDiscoveredCamera {
   camera_id?: string; // Database camera UUID if enabled
   analysis_mode?: string;
   is_new?: boolean;
+  stream_config?: CameraStreamConfig | null; // #691 Phase 3: stored per-camera override
 }
 
 // Legacy keys cleared on load (CR-011 / #601). Web auth is cookie-only.
@@ -469,6 +475,15 @@ export const apiClient = {
      */
     getStreamMetrics: async (): Promise<IStreamMetrics> => {
       return apiFetch('/cameras/stream/metrics');
+    },
+
+    /**
+     * Get live Protect stream status and resolved stream config (#691 Phase 3).
+     * Live fields stay at their inactive defaults when PROTECT_STREAM_ENABLED
+     * is false; effective_config.sources says where each value came from.
+     */
+    getStreamStatus: async (cameraId: string): Promise<CameraStreamStatus> => {
+      return apiFetch(`/cameras/${encodeURIComponent(cameraId)}/stream-status`);
     },
   },
 
@@ -2006,6 +2021,45 @@ export const apiClient = {
         method: 'PUT',
         body: JSON.stringify({ smart_detection_types: filters }),
       });
+      return response.data;
+    },
+
+    /**
+     * Get the stored stream override and resolved stream config for an
+     * enabled Protect camera (#691 Phase 3)
+     * @param controllerId Controller ID
+     * @param protectCameraId Protect camera ID
+     */
+    getCameraStreamConfig: async (
+      controllerId: string,
+      protectCameraId: string
+    ): Promise<ProtectCameraStreamConfigData> => {
+      const response = await apiFetch<{ data: ProtectCameraStreamConfigData }>(
+        `/protect/controllers/${encodeURIComponent(controllerId)}/cameras/${encodeURIComponent(protectCameraId)}/stream-config`
+      );
+      return response.data;
+    },
+
+    /**
+     * Replace the per-camera stream override (admin only, #691 Phase 3).
+     * `null` or `{}` clears it so the camera inherits every global default.
+     * Applies without restarting capture.
+     * @param controllerId Controller ID
+     * @param protectCameraId Protect camera ID
+     * @param streamConfig Override to store, or null to inherit
+     */
+    updateCameraStreamConfig: async (
+      controllerId: string,
+      protectCameraId: string,
+      streamConfig: CameraStreamConfig | null
+    ): Promise<ProtectCameraStreamConfigData> => {
+      const response = await apiFetch<{ data: ProtectCameraStreamConfigData }>(
+        `/protect/controllers/${encodeURIComponent(controllerId)}/cameras/${encodeURIComponent(protectCameraId)}/stream-config`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({ stream_config: streamConfig }),
+        }
+      );
       return response.data;
     },
   },

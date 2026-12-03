@@ -3,6 +3,8 @@
  * Types for system configuration and settings management
  */
 
+import type { StreamChannel, StreamMode } from './stream-config';
+
 export type AIModel = 'gpt-4o-mini' | 'claude-3-haiku' | 'gemini-flash';
 export type DetectionMethod = 'background_subtraction' | 'frame_difference';
 export type TimeFormat = '12h' | '24h';
@@ -69,6 +71,16 @@ export interface SystemSettings {
 
   // Claude Model Selection
   claude_model?: ClaudeModel;  // Selected Claude model (default: claude-haiku-4-5-20251001)
+
+  // #691 Phase 3: Protect stream default overrides (null = .env default applies).
+  // In PUT /system/settings an explicit null clears the stored override.
+  protect_stream_channel?: StreamChannel | null;
+  protect_stream_sample_fps?: number | null;  // 0.5-2.0
+  protect_stream_mode?: StreamMode | null;  // continuous = Low detector loop only
+  protect_ring_enabled?: boolean | null;
+  protect_ring_seconds?: number | null;  // 2-30
+  vlm_frames?: number | null;  // 1-8
+  vlm_window_seconds?: number | null;  // 0.5-10
 }
 
 // Claude model options. Newest first; legacy IDs kept at the bottom for

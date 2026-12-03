@@ -402,11 +402,11 @@ def _native(event_type, smart_values=(), pid="0f0e0d0c-0000-1111-2222-3333444455
 
 
 class TestHandlerWiring:
-    async def _run(self, db_session, service, ai_success=False):
+    async def _run(self, db_session, service, ai_success=False, snapshot_extra=None, analysis_mode="single_frame"):
         camera = make_camera(
             db_session=db_session, name="Driveway", source_type="protect",
             protect_camera_id="protect-cam-drive", is_enabled=True,
-            smart_detection_types='["person", "vehicle"]',
+            smart_detection_types='["person", "vehicle"]', analysis_mode=analysis_mode,
         )
         handler = ProtectEventHandler()
         handler.event_filter._last_event_times.pop(camera.id, None)
@@ -428,6 +428,7 @@ class TestHandlerWiring:
         snapshot = SimpleNamespace(
             thumbnail_path="/api/v1/thumbnails/2026-01-01/drive.jpg",
             timestamp=datetime.now(timezone.utc), image_base64="SNAPSHOT-B64",
+            **(snapshot_extra or {}),
         )
         order = []
 
@@ -467,7 +468,9 @@ class TestHandlerWiring:
             await handler.notifier.drain()
         db_session.expire_all()
         stored = db_session.query(Event).filter(Event.protect_event_id.isnot(None)).one_or_none()
-        return SimpleNamespace(result=result, stored=stored, order=order, bundle=bundle)
+        return SimpleNamespace(
+            result=result, stored=stored, order=order, bundle=bundle, media=media, camera=camera
+        )
 
     def _fake_service(self, enabled=True, schedule=None):
         service = SimpleNamespace(enabled=enabled)
@@ -489,6 +492,28 @@ class TestHandlerWiring:
         with patch.object(ProtectEventHandler, "_post_ai_context_fields", return_value={}) as fields:
             job.fields_builder(_ok_result(), db_session)
         assert fields.call_args.kwargs["bundle"] is run.bundle
+
+    @pytest.mark.asyncio
+    async def test_media_service_gets_the_camera_and_legacy_job_has_no_ring_images(self, db_session):
+        service = self._fake_service()
+        run = await self._run(db_session, service)
+        # #691 Phase 3 PR3: the camera row is passed so the ring can be tried.
+        assert run.media.await_args.kwargs["camera"].id == run.camera.id
+        job = service.schedule.call_args.args[0]
+        assert job.images_base64 == []
+
+    @pytest.mark.asyncio
+    async def test_ring_frames_ride_along_to_the_background_local_job(self, db_session):
+        service = self._fake_service()
+        run = await self._run(
+            db_session,
+            service,
+            snapshot_extra={"frame_source": "ring", "ring_frames": [b"one", b"two", b"three"]},
+            analysis_mode="multi_frame",
+        )
+        job = service.schedule.call_args.args[0]
+        assert run.result is True
+        assert [base64.b64decode(i) for i in job.images_base64] == [b"one", b"two", b"three"]
 
     @pytest.mark.asyncio
     async def test_disabled_fallback_is_not_scheduled(self, db_session):

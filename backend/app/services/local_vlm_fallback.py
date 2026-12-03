@@ -32,7 +32,7 @@ import json
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, ContextManager, Dict, Optional
+from typing import Any, Callable, ContextManager, Dict, List, Optional
 from urllib.parse import urlsplit
 
 from sqlalchemy.orm import Session
@@ -163,6 +163,14 @@ class RedescribeJob:
     # this event's pre-AI context. Optional so the service works without it.
     fields_builder: Optional[FieldsBuilder] = None
     created_monotonic: float = field(default_factory=time.monotonic)
+    # #691 Phase 3 PR3: detection-time ring frames in time order (base64
+    # JPEG). With 2+ entries the call is one multi-image request; otherwise
+    # ``image_base64`` alone is sent, exactly as before.
+    images_base64: List[str] = field(default_factory=list)
+
+    def vlm_images(self, max_frames: int) -> List[str]:
+        images = [i for i in (self.images_base64 or []) if i][: max(1, int(max_frames))]
+        return images if len(images) >= 2 else []
 
 
 @dataclass
@@ -344,8 +352,9 @@ class LocalVLMFallbackService:
         finally:
             self._pending = max(0, self._pending - 1)
 
-    def build_prompt(self, job: RedescribeJob) -> str:
-        """The same prompt the live single-image path builds for this event."""
+    def build_prompt(self, job: RedescribeJob, num_frames: int = 1) -> str:
+        """The same prompt the live single-image path builds for this event
+        (the multi-frame prompt when ``num_frames`` > 1)."""
         from app.services.ai_prompt_service import AIPromptService
         from app.services.identification import ensure_identification_prompt
         from app.services.vision_analysis_orchestrator import get_vision_analysis_orchestrator
@@ -362,7 +371,8 @@ class LocalVLMFallbackService:
             custom_prompt=job.custom_prompt,
             detected_objects=[],
             timestamp=job.local_timestamp,
-            analysis_mode="single_image",
+            analysis_mode="multi_frame" if num_frames > 1 else "single_image",
+            num_frames=num_frames if num_frames > 1 else None,
         )
         return ensure_identification_prompt(prompt)
 
@@ -406,6 +416,11 @@ class LocalVLMFallbackService:
         start = time.time()
         timeout_s = self.config.timeout_ms / 1000.0 if timeout_s is None else float(timeout_s)
         try:
+            from app.core.config import settings as app_settings
+
+            images = job.vlm_images(getattr(app_settings, "LOCAL_VLM_MAX_FRAMES", 8))
+            if images:
+                return await self._redescribe_multi(job, images, timeout_s, start)
             prompt = self.build_prompt(job)
             # PIL work off the event loop; the provider then sees a small image.
             image = await asyncio.to_thread(
@@ -415,6 +430,57 @@ class LocalVLMFallbackService:
             result = await asyncio.wait_for(
                 self._get_provider().generate_description(
                     image,
+                    job.camera_name,
+                    job.local_timestamp or "",
+                    [],
+                    custom_prompt=prompt,
+                    request_timeout_s=timeout_s,
+                ),
+                timeout=timeout_s + 2.0,
+            )
+            tag_frame_condition(result, light)
+            return result
+        except asyncio.TimeoutError:
+            error = f"timeout after {int(timeout_s * 1000)}ms"
+        except Exception as exc:  # noqa: BLE001
+            error = f"{type(exc).__name__}"
+        return AIResult(
+            description="",
+            confidence=0,
+            objects_detected=[],
+            provider=LOCAL_PROVIDER_NAME,
+            tokens_used=0,
+            response_time_ms=int((time.time() - start) * 1000),
+            cost_estimate=0.0,
+            success=False,
+            error=error,
+        )
+
+    async def _redescribe_multi(
+        self, job: RedescribeJob, images: List[str], timeout_s: float, start: float
+    ) -> AIResult:
+        """One bounded multi-image local call for ring frames."""
+        from app.services.ai_providers.local_provider import (
+            LOCAL_PROVIDER_NAME,
+            downscale_image_base64,
+        )
+
+        try:
+            prompt = self.build_prompt(job, num_frames=len(images))
+            prepared: List[str] = []
+            light = None
+            for i, img in enumerate(images):
+                small = await asyncio.to_thread(downscale_image_base64, img, self.config.max_image_side)
+                # Low-light handling per frame; the prompt note is added once.
+                small, maybe_prompt, frame_light = await asyncio.to_thread(
+                    prepare_low_light, small, prompt if i == 0 else ""
+                )
+                if i == 0:
+                    prompt, light = maybe_prompt, frame_light
+                prepared.append(small)
+            result = await asyncio.wait_for(
+                self._get_provider().generate_multi_image_description(
+                    prepared,
                     job.camera_name,
                     job.local_timestamp or "",
                     [],

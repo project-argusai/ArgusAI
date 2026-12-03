@@ -373,7 +373,9 @@ class Settings(BaseSettings):
     # window defaults at runtime through system settings (settings_protect_*,
     # settings_vlm_*). PROTECT_STREAM_ENABLED is the master switch for the
     # Protect stream manager (PR2): while it is false no stream is opened.
-    # Live event/VLM processing does not read these values yet (PR3).
+    # With it on and a camera's ring enabled, Protect events take their
+    # detection-time key frame and VLM frames from the ring, falling back to
+    # the snapshot/clip flow on any miss (PR3).
     PROTECT_STREAM_ENABLED: bool = False
     PROTECT_STREAM_CHANNEL: Literal["low", "medium", "high"] = "low"
     PROTECT_STREAM_SAMPLE_FPS: float = Field(default=1.0, ge=0.5, le=2.0)

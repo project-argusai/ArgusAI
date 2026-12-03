@@ -29,9 +29,9 @@ import io
 import logging
 import os
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List, Sequence
 
 from PIL import Image
 from app.core.decorators import singleton
@@ -65,6 +65,18 @@ THUMBNAIL_HEIGHT = 180
 # Default thumbnail storage path
 DEFAULT_THUMBNAIL_PATH = "data/thumbnails"
 
+# Detection-time key frame from the Protect ring (#691 Phase 3 PR3). The
+# stored image keeps the ring frame's size (<= VLM_FRAME_MAX_SIDE, 1280 by
+# default) instead of a 320x180 thumbnail. Quality steps down from the start
+# value only while the JPEG is over the target, so a typical 1280x720 camera
+# frame lands around 150-250 KB.
+RING_KEYFRAME_JPEG_QUALITY = 85
+RING_KEYFRAME_MIN_QUALITY = 60
+RING_KEYFRAME_QUALITY_STEP = 5
+RING_KEYFRAME_TARGET_BYTES = 250 * 1024
+# Extra (non-key) ring frames sent to the VLM only, never stored.
+RING_VLM_FRAME_JPEG_QUALITY = 85
+
 
 @dataclass
 class SnapshotResult:
@@ -85,6 +97,15 @@ class SnapshotResult:
     height: int
     camera_id: str
     timestamp: datetime
+    # #691 Phase 3 PR3 (all optional; legacy snapshots keep the defaults).
+    # ``frame_source`` is "ring" when the image is the detection-time key frame
+    # from the Protect ring. ``ring_frames`` holds every extracted ring frame
+    # as JPEG bytes in time order (the key frame included, at
+    # ``ring_key_index``); ``ring_frame_offsets`` are seconds from the first.
+    frame_source: str = "snapshot"
+    ring_frames: List[bytes] = field(default_factory=list)
+    ring_key_index: Optional[int] = None
+    ring_frame_offsets: List[float] = field(default_factory=list)
 
 
 @singleton
@@ -427,6 +448,115 @@ class SnapshotService:
             camera_name=camera_name,
             timestamp=timestamp,
         )
+
+    async def process_ring_frames(
+        self,
+        frames: Sequence[Any],
+        key_index: int,
+        camera_id: str,
+        camera_name: str,
+        timestamp: datetime,
+        max_side: int,
+    ) -> Optional[SnapshotResult]:
+        """Store the detection-time ring key frame as the event image.
+
+        ``frames`` are ``ExtractedFrame`` objects (RGB arrays, already
+        ``<= max_side``). The key frame is saved under the normal thumbnail
+        directory and URL scheme at its own size (never the 320x180
+        thumbnail), so serving, notifications, recognition and retention
+        work unchanged. Returns None (caller falls back to the snapshot
+        flow) when nothing could be encoded or written.
+        """
+        if not frames:
+            return None
+        try:
+            key_index = max(0, min(int(key_index), len(frames) - 1))
+            encoded = await asyncio.to_thread(
+                self._encode_ring_frames, list(frames), key_index, int(max_side)
+            )
+            key_bytes, key_size, jpegs = encoded
+            thumbnail_path = await asyncio.to_thread(
+                self._write_thumbnail_bytes, key_bytes, camera_id, timestamp
+            )
+            first_ts = float(getattr(frames[0], "timestamp", 0.0) or 0.0)
+            offsets = [
+                round(max(0.0, float(getattr(f, "timestamp", first_ts) or first_ts) - first_ts), 3)
+                for f in frames
+            ]
+            self._snapshot_success_total += 1
+            return SnapshotResult(
+                image_base64=base64.b64encode(key_bytes).decode("utf-8"),
+                thumbnail_path=thumbnail_path,
+                width=key_size[0],
+                height=key_size[1],
+                camera_id=camera_id,
+                timestamp=timestamp,
+                frame_source="ring",
+                ring_frames=jpegs,
+                ring_key_index=key_index,
+                ring_frame_offsets=offsets,
+            )
+        except Exception as e:
+            logger.warning(
+                "Ring key frame could not be stored for camera '%s'; using the snapshot flow",
+                camera_name,
+                extra={
+                    "event_type": "ring_keyframe_store_failed",
+                    "camera_id": camera_id,
+                    "error_type": type(e).__name__,
+                },
+            )
+            return None
+
+    @staticmethod
+    def _ring_frame_image(frame: Any, max_side: int) -> Image.Image:
+        image = Image.fromarray(frame.image).convert("RGB")
+        if max_side >= 2 and max(image.size) > max_side:
+            image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+        return image
+
+    @staticmethod
+    def encode_keyframe_jpeg(image: Image.Image) -> bytes:
+        """JPEG for the stored key frame: start at RING_KEYFRAME_JPEG_QUALITY
+        and step down (not below RING_KEYFRAME_MIN_QUALITY) while over
+        RING_KEYFRAME_TARGET_BYTES."""
+        quality = RING_KEYFRAME_JPEG_QUALITY
+        while True:
+            buf = io.BytesIO()
+            image.save(buf, format="JPEG", quality=quality, optimize=True)
+            data = buf.getvalue()
+            if len(data) <= RING_KEYFRAME_TARGET_BYTES or quality <= RING_KEYFRAME_MIN_QUALITY:
+                return data
+            quality = max(RING_KEYFRAME_MIN_QUALITY, quality - RING_KEYFRAME_QUALITY_STEP)
+
+    def _encode_ring_frames(self, frames: List[Any], key_index: int, max_side: int):
+        jpegs: List[bytes] = []
+        key_bytes = b""
+        key_size = (0, 0)
+        for i, frame in enumerate(frames):
+            image = self._ring_frame_image(frame, max_side)
+            if i == key_index:
+                key_bytes = self.encode_keyframe_jpeg(image)
+                key_size = image.size
+                jpegs.append(key_bytes)
+            else:
+                buf = io.BytesIO()
+                image.save(buf, format="JPEG", quality=RING_VLM_FRAME_JPEG_QUALITY)
+                jpegs.append(buf.getvalue())
+        if not key_bytes:
+            raise ValueError("key frame did not encode")
+        return key_bytes, key_size, jpegs
+
+    def _write_thumbnail_bytes(self, data: bytes, camera_id: str, timestamp: datetime) -> str:
+        """Write JPEG bytes with the same layout and URL as _generate_thumbnail."""
+        date_str = timestamp.strftime("%Y-%m-%d")
+        timestamp_str = timestamp.strftime("%Y%m%d_%H%M%S")
+        filename = f"{camera_id}_{timestamp_str}_{uuid.uuid4().hex[:8]}.jpg"
+        date_dir = os.path.join(self._thumbnail_path, date_str)
+        os.makedirs(date_dir, exist_ok=True)
+        with open(os.path.join(date_dir, filename), "wb") as fh:
+            fh.write(data)
+        return f"/api/v1/thumbnails/{date_str}/{filename}"
 
     def _resize_for_ai(
         self,

@@ -398,6 +398,10 @@ class ProtectEventHandler:
             def _fields(ai_result, db, _bundle=bundle, _type=event_type):
                 return self._post_ai_context_fields(ai_result, _type, db, bundle=_bundle)
 
+            from app.services.protect_ai_pipeline import frames_to_base64, ring_vlm_frames
+
+            ring_frames = ring_vlm_frames(snapshot_result, camera)
+
             service.schedule(
                 RedescribeJob(
                     event_id=getattr(stored_event, "id", None),
@@ -408,6 +412,7 @@ class ProtectEventHandler:
                     local_timestamp=getattr(bundle, "local_timestamp", None),
                     custom_prompt=getattr(bundle, "custom_prompt", None),
                     fields_builder=_fields,
+                    images_base64=frames_to_base64(ring_frames) if ring_frames else [],
                 )
             )
         except Exception as exc:
@@ -663,6 +668,7 @@ class ProtectEventHandler:
                         event_timestamp=event_timestamp,
                         is_doorbell_ring=is_doorbell_ring,
                         analysis_mode=camera.analysis_mode,
+                        camera=camera,
                     )
 
                     snapshot_result = media.snapshot_result
@@ -1151,6 +1157,7 @@ class ProtectEventHandler:
                     analysis_mode=camera.analysis_mode,
                     detection=detection_hints,
                     anchor_jpeg=anchor_jpeg,
+                    camera=camera,
                 )
                 snapshot_result = media.snapshot_result
                 clip_path = media.clip_path

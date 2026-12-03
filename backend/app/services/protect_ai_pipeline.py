@@ -48,6 +48,7 @@ class ProtectAIPipeline:
         self._last_frame_timestamps: List[float] = []
         self._last_context_bundle = None
         self._last_subject_crop_count = 0
+        self._last_frame_source: Optional[str] = None
 
     async def submit_snapshot_for_analysis(
         self,
@@ -88,9 +89,8 @@ class ProtectAIPipeline:
             extra={"event_type": "local_primary_vehicle_make_escalation_failed"},
         )
         self._restore_event_state(escalation.get("bundle"))
-        self._last_analysis_mode = "single_frame"
-        self._last_requested_mode = "local_primary"
-        self._last_frame_count = 1
+        self._mark_local_primary(escalation.get("local_frames") or 1)
+        self._last_frame_source = escalation.get("frame_source")
         self._last_fallback_reason = f"{escalation.get('reason') or 'local_primary:vehicle_no_make'};cloud_failed"
         return local_result
 
@@ -116,6 +116,7 @@ class ProtectAIPipeline:
         self._last_frame_timestamps = []
         self._last_context_bundle = None
         self._last_subject_crop_count = 0
+        self._last_frame_source = getattr(snapshot_result, "frame_source", None)
 
         # Lazy import to avoid circular dependency
         from app.services.vision_analysis_orchestrator import get_vision_analysis_orchestrator
@@ -158,15 +159,22 @@ class ProtectAIPipeline:
 
             local_first = LocalFirstConfig.from_settings()
             cloud_is_fallback = False
+            # Detection-time ring frames (#691 Phase 3 PR3). Empty unless the
+            # ring supplied 2+ frames and the camera is not single_frame.
+            ring_frames = ring_vlm_frames(snapshot_result, camera)
+            own_frame_source = self._last_frame_source
             if local_first.enabled:
                 # This singleton keeps per-event state, and the local wait can
                 # be long while other events run. Restore this event's state
                 # after the await so the handler reads its own context.
                 own_bundle = self._last_context_bundle
                 local_result, problem = await self._try_local_primary(
-                    snapshot_result, camera, event_type, local_timestamp, custom_prompt, local_first
+                    snapshot_result, camera, event_type, local_timestamp, custom_prompt, local_first,
+                    ring_frames=ring_frames,
                 )
                 self._restore_event_state(own_bundle)
+                self._last_frame_source = own_frame_source
+                local_frames = len(ring_frames) if ring_frames else 1
                 from app.services.local_first import (
                     get_cloud_fallback_budget,
                     should_escalate_night_vehicle,
@@ -202,6 +210,8 @@ class ProtectAIPipeline:
                             escalation["local_result"] = local_result
                             escalation["bundle"] = own_bundle
                             escalation["reason"] = f"local_primary:{escalate_reason}"
+                            escalation["local_frames"] = local_frames
+                            escalation["frame_source"] = own_frame_source
                         self._last_fallback_reason = f"local_primary:{escalate_reason}"
                         cloud_is_fallback = True
                     else:
@@ -212,14 +222,10 @@ class ProtectAIPipeline:
                             extra={"event_type": "local_primary_vehicle_make_cap_reached"},
                         )
                         self._last_fallback_reason = f"local_primary:{escalate_reason};cloud_cap_reached"
-                        self._last_analysis_mode = "single_frame"
-                        self._last_requested_mode = "local_primary"
-                        self._last_frame_count = 1
+                        self._mark_local_primary(local_frames)
                         return local_result
                 elif problem is None:
-                    self._last_analysis_mode = "single_frame"
-                    self._last_requested_mode = "local_primary"
-                    self._last_frame_count = 1
+                    self._mark_local_primary(local_frames)
                     return local_result
             if local_first.enabled and problem is not None:
                 if not budget.try_acquire():
@@ -229,9 +235,7 @@ class ProtectAIPipeline:
                         budget.cap,
                         extra={"event_type": "local_primary_cloud_cap_reached", "reason": problem},
                     )
-                    self._last_analysis_mode = "single_frame"
-                    self._last_requested_mode = "local_primary"
-                    self._last_frame_count = 1
+                    self._mark_local_primary(local_frames)
                     self._last_fallback_reason = f"local_primary:{problem};cloud_cap_reached"
                     if problem == "low_confidence":
                         return local_result  # stored and flagged low confidence
@@ -262,6 +266,8 @@ class ProtectAIPipeline:
                     "event_type": "protect_ai_submission",
                     "requested_mode": requested_mode,
                     "clip_available": clip_path is not None,
+                    "frame_source": self._last_frame_source or "snapshot",
+                    "ring_frame_count": len(ring_frames),
                 }
             )
 
@@ -295,11 +301,18 @@ class ProtectAIPipeline:
 
             # === Multi-frame path (for multi_frame OR as the documented fallback
             #     step for a configured video_native camera) ===
-            if requested_mode in ("multi_frame", "video_native") and clip_path:
+            if requested_mode in ("multi_frame", "video_native") and (clip_path or ring_frames):
                 try:
-                    frames, timestamps = await self._extract_frames_from_clip(
-                        clip_path, camera, detection=detection, clip_plan=clip_plan
-                    )
+                    if ring_frames:
+                        # Detection-time High-channel frames from the ring
+                        # (#691 Phase 3 PR3) instead of frames from a clip.
+                        frames = list(ring_frames)
+                        timestamps = list(getattr(snapshot_result, "ring_frame_offsets", None) or [])
+                        self._last_subject_crop_count = 0
+                    else:
+                        frames, timestamps = await self._extract_frames_from_clip(
+                            clip_path, camera, detection=detection, clip_plan=clip_plan
+                        )
                     if frames:
                         # event_type is Protect's unverified smart-detect label.
                         # It is not passed as a confirmed object list.
@@ -323,7 +336,11 @@ class ProtectAIPipeline:
                         if ai_result and ai_result.success:
                             logger.info(
                                 f"Multi-frame analysis successful for camera '{camera.name}' ({len(frames)} frames)",
-                                extra={"event_type": "protect_ai_multi_frame_success"}
+                                extra={
+                                    "event_type": "protect_ai_multi_frame_success",
+                                    "frame_source": "ring" if ring_frames else "clip",
+                                    "frame_count": len(frames),
+                                }
                             )
                         else:
                             from app.services.ai_provider_order import (
@@ -462,6 +479,13 @@ class ProtectAIPipeline:
         self._last_context_bundle = bundle
         self._last_subject_crop_count = 0
 
+    def _mark_local_primary(self, frame_count: int) -> None:
+        """Tracking for an answer kept from the local-first call."""
+        frame_count = max(1, int(frame_count or 1))
+        self._last_analysis_mode = "multi_frame" if frame_count > 1 else "single_frame"
+        self._last_requested_mode = "local_primary"
+        self._last_frame_count = frame_count
+
     async def _try_local_primary(
         self,
         snapshot_result: SnapshotResult,
@@ -470,8 +494,12 @@ class ProtectAIPipeline:
         local_timestamp: Optional[str],
         custom_prompt: Optional[str],
         config: Any,
+        ring_frames: Optional[List[bytes]] = None,
     ):
-        """Ask the local model first. Returns (result or None, problem or None)."""
+        """Ask the local model first. Returns (result or None, problem or None).
+
+        With 2+ ``ring_frames`` the local model gets all of them in one
+        multi-image request; otherwise the single snapshot as before."""
         from app.services.local_first import local_answer_problem
         from app.services.local_vlm_fallback import (
             RedescribeJob,
@@ -487,6 +515,7 @@ class ProtectAIPipeline:
             event_type=event_type,
             local_timestamp=local_timestamp,
             custom_prompt=custom_prompt,
+            images_base64=frames_to_base64(ring_frames) if ring_frames else [],
         )
         outcome = await service.describe_now(job, config.max_wait_ms / 1000.0)
         if outcome.result is None:
@@ -590,6 +619,11 @@ class ProtectAIPipeline:
         return self._last_frame_count
 
     @property
+    def last_frame_source(self) -> Optional[str]:
+        """"ring" when this event's image came from the Protect ring."""
+        return self._last_frame_source
+
+    @property
     def last_fallback_reason(self) -> Optional[str]:
         return self._last_fallback_reason
 
@@ -609,6 +643,34 @@ def get_protect_ai_pipeline() -> "ProtectAIPipeline":
 
 def reset_protect_ai_pipeline() -> None:
     ProtectAIPipeline._reset_instance()
+
+
+def ring_vlm_frames(snapshot_result: Any, camera: Any) -> List[bytes]:
+    """Ring frames to send to the VLM for this event (#691 Phase 3 PR3).
+
+    Empty (the existing snapshot/clip flow applies) unless the event image
+    came from the ring with 2+ frames and the camera's analysis_mode is not
+    ``single_frame`` (a single_frame camera gets the key frame only). Capped
+    at ``LOCAL_VLM_MAX_FRAMES``.
+    """
+    if getattr(snapshot_result, "frame_source", None) != "ring":
+        return []
+    frames = [f for f in (getattr(snapshot_result, "ring_frames", None) or []) if f]
+    if len(frames) < 2:
+        return []
+    if (getattr(camera, "analysis_mode", None) or "multi_frame") == "single_frame":
+        return []
+    from app.core.config import settings
+
+    cap = max(1, int(getattr(settings, "LOCAL_VLM_MAX_FRAMES", 8)))
+    frames = frames[:cap]
+    return frames if len(frames) >= 2 else []
+
+
+def frames_to_base64(frames: List[bytes]) -> List[str]:
+    import base64
+
+    return [base64.b64encode(f).decode("utf-8") for f in frames]
 
 
 def _local_failure(problem: str) -> "AIResult":

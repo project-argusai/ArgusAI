@@ -6,8 +6,8 @@ Precedence for each field, highest first:
 2. an admin system-setting override (``settings_protect_*`` / ``settings_vlm_*``),
 3. the global ``Settings`` value (``.env`` or its declared default).
 
-PR1 only resolves and reports the configuration; nothing in the capture or
-analysis pipeline consumes it yet.
+The Protect stream manager (PR2) and the Protect event frame path (PR3,
+``protect_ring_frames``) consume the resolved values.
 """
 from __future__ import annotations
 

@@ -708,6 +708,14 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"Incident sweep not started: {type(e).__name__}")
 
+    # #691 Phase 3 PR2: Protect RTSPS stream readers + High-channel packet ring.
+    # No-op (no thread, no stream) unless PROTECT_STREAM_ENABLED=true.
+    try:
+        from app.services.protect_stream_manager import get_protect_stream_manager
+        await get_protect_stream_manager().start()
+    except Exception as e:
+        logger.warning(f"Protect stream manager not started: {type(e).__name__}")
+
     yield  # Application runs here
 
     # Shutdown logic with structured logging
@@ -772,6 +780,13 @@ async def lifespan(app: FastAPI):
             f"Error disconnecting MQTT: {e}",
             extra={"event_type": "mqtt_shutdown_error", "error": str(e)}
         )
+
+    # Stop Protect stream readers before the controllers disconnect (#691 PR2)
+    try:
+        from app.services.protect_stream_manager import get_protect_stream_manager
+        await get_protect_stream_manager().stop()
+    except Exception as e:
+        logger.warning(f"Protect stream manager stop failed: {type(e).__name__}")
 
     # Disconnect Protect controllers (Story P2-1.4, AC5)
     # Must happen before other services shutdown

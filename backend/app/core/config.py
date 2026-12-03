@@ -371,9 +371,9 @@ class Settings(BaseSettings):
     # camera can override any of them through its nullable ``stream_config``
     # JSON column (NULL = inherit). Admins can also override the stream/ring/VLM
     # window defaults at runtime through system settings (settings_protect_*,
-    # settings_vlm_*). PR1 only stores and exposes these values: nothing reads
-    # them at runtime yet, so they change no behaviour until the stream worker
-    # (PR2) lands. PROTECT_STREAM_ENABLED is the master switch for that worker.
+    # settings_vlm_*). PROTECT_STREAM_ENABLED is the master switch for the
+    # Protect stream manager (PR2): while it is false no stream is opened.
+    # Live event/VLM processing does not read these values yet (PR3).
     PROTECT_STREAM_ENABLED: bool = False
     PROTECT_STREAM_CHANNEL: Literal["low", "medium", "high"] = "low"
     PROTECT_STREAM_SAMPLE_FPS: float = Field(default=1.0, ge=0.5, le=2.0)
@@ -383,6 +383,10 @@ class Settings(BaseSettings):
     # High-channel compressed packet ring for detection-time key frames.
     PROTECT_RING_ENABLED: bool = False
     PROTECT_RING_SECONDS: int = Field(default=10, ge=2, le=30)
+    # Hard per-camera memory cap (MB) for that ring. Oldest GOPs are dropped
+    # first, so a high-bitrate stream keeps less than PROTECT_RING_SECONDS
+    # rather than growing past the cap (10 Mbps x 30 s is ~38 MB).
+    PROTECT_RING_MAX_MB: int = Field(default=48, ge=4, le=256)
     # Frames per VLM call taken from the ring around the detection time.
     VLM_WINDOW_SECONDS: float = Field(default=1.0, ge=0.5, le=10.0)
     VLM_FRAMES: int = Field(default=1, ge=1, le=8)

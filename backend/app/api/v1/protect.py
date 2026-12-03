@@ -73,6 +73,7 @@ from app.schemas.protect import (
 )
 from app.services.protect_service import ProtectService
 from app.services.service_container import container
+from app.services.protect_stream_manager import get_protect_stream_manager  # #691 Phase 3 PR2
 from app.services.stream_config import (  # #691 Phase 3
     parse_stream_config,
     resolve_stream_config,
@@ -1241,7 +1242,8 @@ async def update_camera_stream_config(
     Replace the per-camera stream override for an enabled Protect camera
     (#691 Phase 3). ``null`` or ``{}`` clears it (inherit global defaults).
 
-    Configuration only: no stream worker reads it yet, so nothing restarts.
+    Capture never restarts. When PROTECT_STREAM_ENABLED is true the Protect
+    stream manager reconciles this camera's readers shortly after the update.
 
     Raises:
         404: Controller or camera not found
@@ -1263,6 +1265,9 @@ async def update_camera_stream_config(
     )
 
     container.protect_service.clear_camera_cache(controller_id)
+    # #691 Phase 3 PR2: reconcile only this camera's stream readers (no-op
+    # while PROTECT_STREAM_ENABLED is false).
+    get_protect_stream_manager().request_reconcile(str(camera.id))
     return _stream_config_response(db, camera, camera_id)
 
 

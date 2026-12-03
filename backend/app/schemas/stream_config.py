@@ -6,8 +6,8 @@ inherits the global default, and a ``NULL`` column inherits everything.
 ``EffectiveStreamConfig`` is the fully resolved result of merging an override
 over the global defaults (see ``app.services.stream_config``).
 
-PR1 only stores, validates, and exposes these values. Nothing in the capture
-or analysis pipeline reads them yet.
+The Protect stream manager (PR2) reads the resolved values; live event/VLM
+processing does not use them yet.
 """
 from typing import Dict, Literal, Optional
 
@@ -108,14 +108,23 @@ class EffectiveStreamConfig(BaseModel):
 
 
 class StreamStatusResponse(BaseModel):
-    """Live stream status for one camera. Inactive until the stream worker exists (PR2)."""
+    """Live Protect stream status for one camera (PR2).
+
+    All live fields keep their inactive defaults when PROTECT_STREAM_ENABLED is
+    false or no reader runs for the camera. ``last_error`` is a short fixed code
+    (e.g. ``timeout``, ``stream_url_unavailable``); stream URLs and raw error
+    text are never returned.
+    """
 
     camera_id: str
-    active: bool = Field(False, description="Whether a stream worker is running for this camera")
-    connected: bool = False
-    channel: Optional[StreamChannel] = Field(None, description="Channel the worker is reading")
-    measured_fps: float = 0.0
-    ring_depth_seconds: float = 0.0
-    reconnect_count: int = 0
-    last_error: Optional[str] = None
+    active: bool = Field(False, description="Whether a stream reader is running for this camera")
+    connected: bool = Field(False, description="Whether the detector-channel reader is connected")
+    channel: Optional[StreamChannel] = Field(None, description="Channel the detector reader is reading")
+    measured_fps: float = Field(0.0, description="Video packets per second received on the detector channel")
+    ring_depth_seconds: float = Field(0.0, description="Seconds of compressed video held in the ring")
+    reconnect_count: int = Field(0, description="Reconnect attempts across this camera's readers")
+    last_error: Optional[str] = Field(None, description="Most recent sanitized error code, if any")
+    ring_active: bool = Field(False, description="Whether a High-channel packet ring is being filled")
+    ring_channel: Optional[StreamChannel] = Field(None, description="Channel feeding the ring (high)")
+    ring_bytes: int = Field(0, description="Compressed bytes held in the ring (capped by PROTECT_RING_MAX_MB)")
     effective_config: EffectiveStreamConfig

@@ -159,8 +159,8 @@ def test_wall_time_is_monotonic():
 
 # --- extraction ---------------------------------------------------------------------
 
-def _assert_matches_source(frame, tolerance=12):
-    index = round((frame.timestamp - T0) * FPS)
+def _assert_matches_source(frame, tolerance=12, t0=T0):
+    index = round((frame.timestamp - t0) * FPS)
     assert abs(int(frame.image.mean()) - level_for(index)) <= tolerance
 
 
@@ -262,3 +262,50 @@ def test_extract_hevc():
     assert all(max(f.width, f.height) <= 320 for f in frames)
     for f in frames:
         _assert_matches_source(f)
+
+
+def test_extract_rejects_invalid_max_side(h264):
+    ring = _ring_with(h264, max_seconds=10)
+    assert ring.extract_frames(timestamp=T0 + 3, max_side=1) == []
+    assert ring.extract_frames(timestamp=T0 + 3, max_side=0) == []
+    with pytest.raises(ValueError, match="max_side"):
+        scaled_size(640, 360, 1)
+
+
+def test_reconnect_discontinuity_drops_midgop_and_avoids_pts_collision(h264):
+    """A reconnect without a codec change must not attach mid-GOP packets to
+    the previous session or collide when PTS restarts at 0 (#785 M1)."""
+    packets, name, extradata, tb = h264
+    first = [p for p in packets if p.pts is not None and p.pts < 2 * FPS]
+    assert first and first[0].is_keyframe
+    ring = PacketRingBuffer(max_seconds=10)
+    ring.set_codec(name, extradata, tb)
+    _fill(ring, first)
+    before = ring.packet_count
+    assert before > 0
+    gen0 = ring.time_range()
+
+    ring.mark_discontinuity()
+    # Same codec, PTS restarting at 0, mid-GOP stray packet: must be dropped.
+    stray = next(p for p in packets if not p.is_keyframe)
+    assert ring.append(bytes(stray), pts=0, dts=0, is_keyframe=False, wall_ts=T0 + 2.5) is False
+    assert ring.packet_count == before
+    assert ring.time_range() == gen0
+
+    # New session: keyframe + following packets, PTS from 0, later wall time.
+    t1 = T0 + 3.0
+    _fill(ring, first, t0=t1)
+    assert ring.packet_count > before
+
+    # Overlapping PTS (e.g. 15) in both sessions must decode to the right frame.
+    old = ring.extract_frames(timestamp=T0 + 1.0, num_frames=3, window_seconds=1.0, max_side=320)
+    new = ring.extract_frames(timestamp=t1 + 1.0, num_frames=3, window_seconds=1.0, max_side=320)
+    assert len(old) == 3 and len(new) == 3
+    for f in old:
+        _assert_matches_source(f, t0=T0)
+        assert f.timestamp < t1
+    for f in new:
+        _assert_matches_source(f, t0=t1)
+        assert f.timestamp >= t1
+    # The two windows are distinct moments, not a collided decode of one GOP.
+    assert [round(f.timestamp, 3) for f in old] != [round(f.timestamp, 3) for f in new]

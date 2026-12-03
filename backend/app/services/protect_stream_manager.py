@@ -372,12 +372,17 @@ class StreamReader:
         self._anchor_wall = self._anchor_pts = None
         self._reset_decoder()
         ctx = getattr(video, "codec_context", None)
-        if self.ring is not None and ROLE_RING in self.roles and ctx is not None:
-            self.ring.set_codec(
-                getattr(ctx, "name", None) or getattr(getattr(video, "codec", None), "name", "h264"),
-                getattr(ctx, "extradata", None),
-                getattr(video, "time_base", None),
-            )
+        if self.ring is not None and ROLE_RING in self.roles:
+            # Always mark a discontinuity, even when the codec is unchanged:
+            # mid-GOP packets from the new session must not attach to the
+            # previous GOP, and PTS often restarts at 0 after a reconnect.
+            self.ring.mark_discontinuity()
+            if ctx is not None:
+                self.ring.set_codec(
+                    getattr(ctx, "name", None) or getattr(getattr(video, "codec", None), "name", "h264"),
+                    getattr(ctx, "extradata", None),
+                    getattr(video, "time_base", None),
+                )
 
     def _on_disconnected(self) -> None:
         with self._lock:
@@ -640,16 +645,21 @@ class ProtectStreamManager:
     # -- lifecycle ------------------------------------------------------------
 
     async def start(self) -> None:
-        """Start readers for every eligible camera. No-op when disabled."""
+        """Start readers for every eligible camera. No-op when disabled
+        or already started. ``_started`` is set only after the initial
+        reconcile succeeds, so a failed start does not accept reconcile
+        requests or leave a periodic task unscheduled."""
         if not self.enabled():
             logger.info(
                 "Protect stream manager disabled (PROTECT_STREAM_ENABLED=false)",
                 extra={"event_type": "protect_stream_manager_disabled"},
             )
             return
-        self._started = True
+        if self._started:
+            return
         await self.reconcile()
         self._periodic_task = asyncio.create_task(self._periodic_reconcile())
+        self._started = True
         logger.info(
             "Protect stream manager started",
             extra={"event_type": "protect_stream_manager_started", "camera_count": len(self._cameras)},
@@ -720,18 +730,27 @@ class ProtectStreamManager:
             self._pending = loop.create_task(self._debounced_reconcile())
 
     async def _debounced_reconcile(self) -> None:
+        """Run pending reconciles, then immediately follow up if more
+        requests arrived while a pass was already in flight (so a change
+        is not delayed until the 60 s periodic tick)."""
         try:
-            await asyncio.sleep(RECONCILE_DEBOUNCE_SECONDS)
-            ids, self._pending_ids = self._pending_ids, set()
-            if ids is None:
-                await self.reconcile()
-            else:
-                for cid in sorted(ids):
-                    await self.reconcile(cid)
+            while self._started:
+                await asyncio.sleep(RECONCILE_DEBOUNCE_SECONDS)
+                ids, self._pending_ids = self._pending_ids, set()
+                try:
+                    if ids is None:
+                        await self.reconcile()
+                    else:
+                        for cid in sorted(ids):
+                            await self.reconcile(cid)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Protect stream reconcile failed (%s)", type(exc).__name__)
+                # More work arrived during the pass: debounce once more and go again.
+                if self._pending_ids is None or self._pending_ids:
+                    continue
+                break
         except asyncio.CancelledError:
             pass
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Protect stream reconcile failed (%s)", type(exc).__name__)
 
     async def reconcile(self, camera_id: Optional[str] = None) -> None:
         """Bring readers in line with the resolved config for one camera (or

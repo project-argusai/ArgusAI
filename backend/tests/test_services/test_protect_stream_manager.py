@@ -506,3 +506,72 @@ def test_resolve_protect_stream_url_db_error_returns_none(monkeypatch):
 
     monkeypatch.setattr(database, "SessionLocal", lambda: Boom())
     assert psm.resolve_protect_stream_url("cam", "low") is None
+
+
+def test_start_is_idempotent_and_failed_start_is_not_started(enabled, monkeypatch):
+    mgr = ProtectStreamManager()
+    mgr.configure(loader=lambda cid: {}, url_provider=lambda cid, ch: None)
+
+    async def go():
+        await mgr.start()
+        task = mgr._periodic_task
+        assert mgr._started is True and task is not None
+        await mgr.start()
+        assert mgr._periodic_task is task
+        await mgr.stop()
+
+        async def boom(camera_id=None):
+            raise RuntimeError("db down")
+
+        monkeypatch.setattr(mgr, "reconcile", boom)
+        with pytest.raises(RuntimeError, match="db down"):
+            await mgr.start()
+        assert mgr._started is False
+        assert mgr._periodic_task is None
+        mgr.request_reconcile("cam-1")
+        assert mgr._pending is None
+
+    asyncio.run(go())
+
+
+def test_reconcile_requested_during_running_pass_is_rescheduled(enabled, monkeypatch):
+    """A request that arrives while a debounced pass is in flight must run
+    promptly after that pass, not wait for the 60 s periodic tick (#785 M2)."""
+    monkeypatch.setattr(psm, "RECONCILE_DEBOUNCE_SECONDS", 0.01)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+    real = ProtectStreamManager.reconcile
+    pass_no = {"n": 0}
+
+    async def slow(self, camera_id=None):
+        pass_no["n"] += 1
+        calls.append(camera_id)
+        # Block only the first post-start reconcile so we can interleave a request.
+        if pass_no["n"] == 2:
+            started.set()
+            await release.wait()
+        return await real(self, camera_id)
+
+    monkeypatch.setattr(ProtectStreamManager, "reconcile", slow)
+    mgr = ProtectStreamManager()
+    mgr.configure(loader=lambda cid: {}, url_provider=lambda cid, ch: None)
+
+    async def go():
+        await mgr.start()
+        assert calls == [None]
+        t0 = time.monotonic()
+        mgr.request_reconcile("cam-a")
+        await asyncio.wait_for(started.wait(), timeout=2)
+        mgr.request_reconcile("cam-b")
+        # The in-flight pass is still running; cam-b is only queued.
+        assert "cam-b" not in calls
+        release.set()
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and "cam-b" not in calls:
+            await asyncio.sleep(0.01)
+        assert "cam-b" in calls
+        assert time.monotonic() - t0 < 5  # not delayed to the 60 s periodic tick
+        await mgr.stop()
+
+    asyncio.run(go())

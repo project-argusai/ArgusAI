@@ -57,6 +57,7 @@ class RingPacket:
     dts: Optional[int]
     is_keyframe: bool
     wall_ts: float
+    generation: int = 0  # increments on each stream discontinuity
 
     @property
     def size(self) -> int:
@@ -105,8 +106,10 @@ class ExtractedFrame:
 
 def scaled_size(width: int, height: int, max_side: int) -> Tuple[int, int]:
     """Size with the long side ``<= max_side`` (aspect kept, even dimensions,
-    never upscaled)."""
-    width, height, max_side = int(width), int(height), max(2, int(max_side))
+    never upscaled). ``max_side`` must be at least 2."""
+    width, height, max_side = int(width), int(height), int(max_side)
+    if max_side < 2:
+        raise ValueError("max_side must be >= 2")
     long_side = max(width, height)
     if long_side <= max_side:
         return width, height
@@ -150,6 +153,8 @@ class PacketRingBuffer:
         self._codec: Optional[CodecInfo] = None
         self._overflow_count = 0
         self._dropped_packets = 0
+        self._generation = 0
+        self._awaiting_keyframe = False
 
     # -- configuration ----------------------------------------------------
 
@@ -175,6 +180,18 @@ class PacketRingBuffer:
                 self._clear_locked()
             self._codec = info
 
+    def mark_discontinuity(self) -> None:
+        """A stream reconnect (or any break in the packet sequence).
+
+        Inter frames that arrive after this call are dropped until the next
+        keyframe starts a fresh GOP, and packets from the new session are
+        tagged with a new generation so extraction never merges or collides
+        PTS values with the previous session (Protect PTS often restarts at 0).
+        """
+        with self._lock:
+            self._generation += 1
+            self._awaiting_keyframe = True
+
     def clear(self) -> None:
         with self._lock:
             self._clear_locked()
@@ -199,13 +216,16 @@ class PacketRingBuffer:
             if self._gops:
                 # Keep stored wall time monotonic even if the reader re-anchors.
                 wall_ts = max(float(wall_ts), self._gops[-1].end_ts)
-            packet = RingPacket(bytes(data), pts, dts, bool(is_keyframe), float(wall_ts))
+            packet = RingPacket(
+                bytes(data), pts, dts, bool(is_keyframe), float(wall_ts), self._generation
+            )
             if size > self._max_bytes:
                 self._overflow_locked()
                 return False
             if packet.is_keyframe:
+                self._awaiting_keyframe = False
                 self._gops.append(_Gop())
-            elif not self._gops:
+            elif self._awaiting_keyframe or not self._gops:
                 self._dropped_packets += 1
                 return False  # wait for a keyframe; inter frames alone are undecodable
             gop = self._gops[-1]
@@ -367,6 +387,8 @@ class PacketRingBuffer:
         """
         if not PYAV_AVAILABLE:
             return []
+        if int(max_side) < 2:
+            return []
         count = max(1, min(int(num_frames), max(1, int(max_frames))))
         bounds = self.window_bounds(timestamp, window_seconds)
         if bounds is None:
@@ -396,26 +418,56 @@ def _decode_targets(
 
     Only the selected frames are converted to RGB, so peak memory is bounded by
     ``len(targets)`` frames at ``max_side`` plus the decoder's own buffers.
+    Packets from different stream generations are decoded independently.
     """
+    # Decode each stream generation on its own decoder so a reconnect that
+    # restarts PTS at 0 cannot collide with packets from the previous session,
+    # and so decoder state never carries across a discontinuity.
+    groups: List[List[RingPacket]] = []
+    for pkt in packets:
+        if not groups or groups[-1][-1].generation != pkt.generation:
+            groups.append([])
+        groups[-1].append(pkt)
+
+    target_ids = {id(p) for p in targets}
+    results: dict = {}
+    for group in groups:
+        if any(id(p) in target_ids for p in group):
+            _decode_group(codec, group, target_ids, results, max_side)
+
+    frames = [results[id(t)] for t in targets if id(t) in results]
+    frames.sort(key=lambda f: f.timestamp)
+    return frames
+
+
+def _decode_group(
+    codec: CodecInfo,
+    packets: Sequence[RingPacket],
+    target_ids: set,
+    results: dict,
+    max_side: int,
+) -> None:
+    """Decode one generation of packets into ``results`` (keyed by packet id)."""
     try:
         ctx = av.CodecContext.create(codec.name, "r")
         if codec.extradata:
             ctx.extradata = codec.extradata
     except Exception as exc:
         logger.warning("ring decoder could not be created (%s)", type(exc).__name__)
-        return []
+        return
 
-    target_ids = {id(p) for p in targets}
-    by_pts = {p.pts: p for p in packets if p.pts is not None}
+    # PTS is unique only within a generation; key by (generation, pts).
+    by_pts = {(p.generation, p.pts): p for p in packets if p.pts is not None}
     # Fallback when the decoder returns frames without pts: decode order equals
     # presentation order for the no-B-frame streams Protect cameras send.
     order = list(packets)
-    results: dict = {}
     produced = 0
 
     def handle(frame: Any) -> None:
         nonlocal produced
-        src = by_pts.get(frame.pts) if frame.pts is not None else None
+        src = None
+        if frame.pts is not None and packets:
+            src = by_pts.get((packets[0].generation, frame.pts))
         if src is None and produced < len(order):
             src = order[produced]
         produced += 1
@@ -444,7 +496,3 @@ def _decode_targets(
                 handle(frame)
         except Exception as exc:
             logger.debug("ring decoder flush failed (%s)", type(exc).__name__)
-
-    frames = [results[id(t)] for t in targets if id(t) in results]
-    frames.sort(key=lambda f: f.timestamp)
-    return frames

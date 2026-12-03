@@ -25,7 +25,19 @@ class LeakyError(RuntimeError):
     pass
 
 
+# Standard LogRecord fields are not application-controlled log content.
+# Dumping them (especially numeric metadata like created/msecs/thread/process)
+# caused a CI flake: "8443" matching a Unix timestamp fraction like .8443625.
+_STANDARD_LOG_RECORD_ATTRS = frozenset({
+    "args", "asctime", "created", "exc_info", "exc_text", "filename",
+    "funcName", "levelname", "levelno", "lineno", "message", "module",
+    "msecs", "msg", "name", "pathname", "process", "processName",
+    "relativeCreated", "stack_info", "thread", "threadName", "taskName",
+})
+
+
 def _record_blob(record) -> str:
+    """Message, traceback, and custom extras — not standard LogRecord metadata."""
     parts = [str(record.msg), repr(record.args), record.getMessage()]
     if record.exc_info:
         import traceback
@@ -34,7 +46,11 @@ def _record_blob(record) -> str:
         parts.append(record.exc_text)
     if record.stack_info:
         parts.append(record.stack_info)
-    parts.append(repr(sorted(vars(record).items(), key=lambda kv: kv[0])))
+    extras = sorted(
+        (key, value) for key, value in vars(record).items()
+        if key not in _STANDARD_LOG_RECORD_ATTRS
+    )
+    parts.append(repr(extras))
     return "\n".join(parts)
 
 
@@ -191,4 +207,24 @@ class TestEndpointHost:
         assert start and start[0].endpoint_host == "push.example.invalid"
         for r in capture.records:
             blob = _record_blob(r)
-            assert "FAKE-TOKEN" not in blob and "8443" not in blob and "FAKE-ENDPOINT" not in blob
+            # Port and userinfo must be absent from the message and custom extras
+            # (not from standard numeric LogRecord metadata such as record.created).
+            assert "FAKE-TOKEN" not in blob and "FAKE-ENDPOINT" not in blob
+            assert "8443" not in blob and ":8443" not in blob
+
+
+    def test_record_blob_ignores_standard_numeric_metadata(self):
+        """Regression: a timestamp like .8443625 must not fail the port check."""
+        record = logging.LogRecord(
+            name=LOGGER, level=logging.DEBUG, pathname="test.py", lineno=1,
+            msg="_send_to_subscription starting", args=(), exc_info=None)
+        record.created = 1733234567.8443625
+        record.msecs = 844.3625
+        record.relativeCreated = 8443.0
+        record.thread = 8443
+        record.process = 18443
+        record.endpoint_host = "push.example.invalid"
+        blob = _record_blob(record)
+        assert "push.example.invalid" in blob
+        assert "FAKE-TOKEN" not in blob and "FAKE-ENDPOINT" not in blob
+        assert "8443" not in blob and ":8443" not in blob

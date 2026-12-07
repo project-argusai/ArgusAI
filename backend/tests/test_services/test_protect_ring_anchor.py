@@ -56,9 +56,50 @@ class TestSelectAnchor:
         ts, _ = prf.select_anchor(event_ts=T0, start=T0, end=T0 + 20.0, offset=1.5)
         assert ts == T0 + 1.5
 
-    def test_end_before_or_at_start_is_ignored(self):
-        ts, _ = prf.select_anchor(event_ts=T0, start=T0, end=T0 - 1.0, offset=1.5)
-        assert ts == T0 + 1.5
+    def test_end_before_start_is_bad_data_and_ignored(self):
+        ts, src = prf.select_anchor(event_ts=T0, start=T0, end=T0 - 1.0, offset=1.5)
+        assert (ts, src) == (T0 + 1.5, prf.ANCHOR_START_OFFSET)
+
+    def test_end_equal_to_start_is_a_point_event_anchored_at_the_start(self):
+        ts, src = prf.select_anchor(event_ts=T0, start=T0, end=T0, offset=1.5)
+        assert (ts, src) == (T0, prf.ANCHOR_START)
+
+    def test_peak_just_outside_a_point_event_is_ignored(self):
+        ts, src = prf.select_anchor(event_ts=T0, peak=T0 + 10, start=T0, end=T0, offset=1.5)
+        assert (ts, src) == (T0, prf.ANCHOR_START)
+
+    # peak validation -------------------------------------------------------
+
+    @pytest.mark.parametrize("peak", [T0 - 2.0, T0, T0 + 3.0, T0 + 5.0, T0 + 7.0])
+    def test_peak_inside_start_end_with_tolerance_is_used(self, peak):
+        ts, src = prf.select_anchor(event_ts=T0, peak=peak, start=T0, end=T0 + 5.0, offset=1.5)
+        assert (ts, src) == (peak, prf.ANCHOR_PEAK)
+
+    @pytest.mark.parametrize("peak", [T0 - 2.1, T0 + 7.1, T0 + 48.0, T0 - 3600.0])
+    def test_peak_outside_start_end_is_ignored_for_start_rules(self, peak):
+        ts, src = prf.select_anchor(event_ts=T0, peak=peak, start=T0, end=T0 + 5.0, offset=1.5)
+        assert (ts, src) == (T0 + 1.5, prf.ANCHOR_START_OFFSET)
+
+    def test_peak_with_unknown_end_is_used_up_to_30s_after_start(self):
+        assert prf.select_anchor(event_ts=T0, peak=T0 + 30.0, start=T0)[1] == prf.ANCHOR_PEAK
+        ts, src = prf.select_anchor(event_ts=T0, peak=T0 + 30.5, start=T0, offset=1.5)
+        assert (ts, src) == (T0 + 1.5, prf.ANCHOR_START_OFFSET)
+
+    def test_peak_before_start_beyond_tolerance_with_unknown_end_is_ignored(self):
+        ts, src = prf.select_anchor(event_ts=T0, peak=T0 - 5.0, start=T0, offset=1.5)
+        assert (ts, src) == (T0 + 1.5, prf.ANCHOR_START_OFFSET)
+
+    def test_implausible_peak_with_end_only_falls_back_to_end_rule(self):
+        ts, src = prf.select_anchor(event_ts=T0, peak=T0 + 200, end=T0 + 4.0, window=2.0, offset=1.5)
+        assert (ts, src) == (T0 + 3.0, prf.ANCHOR_END)
+        assert prf.select_anchor(event_ts=T0, peak=T0 + 3.0, end=T0 + 4.0, window=2.0)[1] == prf.ANCHOR_PEAK
+
+    def test_peak_with_no_start_or_end_is_trusted(self):
+        assert prf.select_anchor(event_ts=T0, peak=T0 + 100.0) == (T0 + 100.0, prf.ANCHOR_PEAK)
+
+    def test_end_before_start_does_not_invalidate_a_good_peak(self):
+        ts, src = prf.select_anchor(event_ts=T0, peak=T0 + 2.0, start=T0, end=T0 - 9.0)
+        assert (ts, src) == (T0 + 2.0, prf.ANCHOR_PEAK)
 
     def test_end_only_ends_the_window_at_the_end(self):
         ts, src = prf.select_anchor(event_ts=T0, end=T0 + 4.0, window=2.0, offset=1.5)
@@ -175,6 +216,13 @@ class TestCaptureAnchoring:
         attempt = await _capture(manager, T0, peak=T0 + 2.2, start=T0, end=T0 + 5)
         assert manager.calls[0]["timestamp"] == pytest.approx(T0 + 2.2)
         assert attempt.anchor_source == prf.ANCHOR_PEAK
+
+    @pytest.mark.asyncio
+    async def test_implausible_peak_is_ignored_end_to_end(self):
+        manager = _Manager(_Ring(T0 - 5, T0 + 10))
+        attempt = await _capture(manager, T0, peak=T0 + 48.0, start=T0, end=T0 + 5.0)
+        assert manager.calls[0]["timestamp"] == pytest.approx(T0 + 1.5)
+        assert attempt.anchor_source == prf.ANCHOR_START_OFFSET
 
     @pytest.mark.asyncio
     async def test_end_only(self):

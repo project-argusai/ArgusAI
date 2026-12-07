@@ -1,7 +1,7 @@
 /**
  * Global Protect Stream Defaults (#691 Phase 3 PR4).
  *
- * Admin overrides of the 7 runtime-overridable Protect stream defaults. Each
+ * Admin overrides of the 8 runtime-overridable Protect stream defaults. Each
  * field is either overridden or "not set", in which case the server's .env
  * default applies. Saving sends only changed fields to PUT /system/settings;
  * a field reset to its .env default is sent as an explicit `null`, which

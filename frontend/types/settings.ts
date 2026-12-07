@@ -81,6 +81,7 @@ export interface SystemSettings {
   protect_ring_seconds?: number | null;  // 2-30
   vlm_frames?: number | null;  // 1-8
   vlm_window_seconds?: number | null;  // 0.5-10
+  vlm_anchor_offset_seconds?: number | null;  // 0-5
 }
 
 // Claude model options. Newest first; legacy IDs kept at the bottom for

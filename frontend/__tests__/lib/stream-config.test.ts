@@ -26,7 +26,7 @@ const meta = (field: string) => {
 const emptyDraft = (): StreamDraft => draftFromCameraConfig(null);
 
 describe('stream field metadata', () => {
-  it('covers the 7 runtime-overridable fields with backend bounds', () => {
+  it('covers the 8 runtime-overridable fields with backend bounds', () => {
     expect(STREAM_FIELDS.map((m) => m.systemKey)).toEqual([
       'protect_stream_channel',
       'protect_stream_sample_fps',
@@ -35,11 +35,13 @@ describe('stream field metadata', () => {
       'protect_ring_seconds',
       'vlm_frames',
       'vlm_window_seconds',
+      'vlm_anchor_offset_seconds',
     ]);
     expect(meta('sample_fps')).toMatchObject({ min: 0.5, max: 2.0, integer: false });
     expect(meta('ring_seconds')).toMatchObject({ min: 2, max: 30, integer: true });
     expect(meta('vlm_frames')).toMatchObject({ min: 1, max: 8, integer: true });
     expect(meta('vlm_window_seconds')).toMatchObject({ min: 0.5, max: 10, integer: false });
+    expect(meta('vlm_anchor_offset_seconds')).toMatchObject({ min: 0, max: 5, integer: false });
   });
 
   it('notes continuous mode is detector-loop only', () => {
@@ -62,6 +64,9 @@ describe('parseDraftValue', () => {
     ['vlm_frames', '8', 8],
     ['vlm_window_seconds', '0.5', 0.5],
     ['vlm_window_seconds', '10', 10],
+    ['vlm_anchor_offset_seconds', '0', 0],
+    ['vlm_anchor_offset_seconds', '1.5', 1.5],
+    ['vlm_anchor_offset_seconds', '5', 5],
   ])('accepts %s=%s at the bounds', (field, raw, expected) => {
     expect(parseDraftValue(meta(field), raw)).toEqual({ value: expected, error: null });
   });
@@ -77,6 +82,8 @@ describe('parseDraftValue', () => {
     ['vlm_frames', '2.5'],
     ['vlm_window_seconds', '0.4'],
     ['vlm_window_seconds', '10.5'],
+    ['vlm_anchor_offset_seconds', '-0.5'],
+    ['vlm_anchor_offset_seconds', '5.5'],
     ['sample_fps', 'abc'],
     ['sample_fps', '1e1'],
     ['sample_fps', ' '],
@@ -104,6 +111,7 @@ describe('buildSystemStreamPayload', () => {
     protect_ring_seconds: null,
     vlm_frames: 4,
     vlm_window_seconds: null,
+    vlm_anchor_offset_seconds: null,
   };
 
   it('is empty when nothing changed', () => {
@@ -163,6 +171,46 @@ describe('buildCameraStreamConfigPayload', () => {
       ring_seconds: 10,
       trigger_source: 'protect_smart_detect',
     });
+  });
+});
+
+describe('buildCameraStreamConfigPayload key preservation (M1)', () => {
+  it('keeps a stored vlm_anchor_offset_seconds while another field is edited', () => {
+    const existing = { ring_enabled: true, vlm_anchor_offset_seconds: 3 };
+    const draft = draftFromCameraConfig(existing);
+    draft.vlm_frames = '4';
+    expect(buildCameraStreamConfigPayload(draft, existing)).toEqual({
+      ring_enabled: true,
+      vlm_frames: 4,
+      vlm_anchor_offset_seconds: 3,
+    });
+  });
+
+  it('preserves unknown keys from the stored config', () => {
+    const existing = { ring_enabled: true, future_field: 7, other_flag: false } as never;
+    const payload = buildCameraStreamConfigPayload(draftFromCameraConfig(existing), existing);
+    expect(payload).toEqual({ ring_enabled: true, future_field: 7, other_flag: false });
+  });
+
+  it('does not carry over null or undefined stored values', () => {
+    const existing = { vlm_frames: 2, future_field: null } as never;
+    const payload = buildCameraStreamConfigPayload(draftFromCameraConfig(existing), existing);
+    expect(payload).toEqual({ vlm_frames: 2 });
+  });
+
+  it('lets an edited managed field win and a cleared managed field drop out', () => {
+    const existing = { vlm_frames: 2, vlm_anchor_offset_seconds: 1 };
+    const draft = draftFromCameraConfig(existing);
+    draft.vlm_frames = null; // back to inherit
+    draft.vlm_anchor_offset_seconds = '2.5';
+    expect(buildCameraStreamConfigPayload(draft, existing)).toEqual({ vlm_anchor_offset_seconds: 2.5 });
+  });
+
+  it('returns null when only cleared fields remain and nothing else is stored', () => {
+    const existing = { vlm_anchor_offset_seconds: 3 };
+    const draft = draftFromCameraConfig(existing);
+    draft.vlm_anchor_offset_seconds = null;
+    expect(buildCameraStreamConfigPayload(draft, existing)).toBeNull();
   });
 });
 

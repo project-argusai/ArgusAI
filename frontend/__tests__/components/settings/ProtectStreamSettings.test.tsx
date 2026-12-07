@@ -37,6 +37,7 @@ const baseSettings = {
   protect_ring_seconds: null,
   vlm_frames: 4,
   vlm_window_seconds: null,
+  vlm_anchor_offset_seconds: null,
 };
 
 function renderSettings() {
@@ -60,7 +61,7 @@ describe('ProtectStreamSettings', () => {
     vi.mocked(apiClient.settings.update).mockImplementation(async (payload) => ({ ...baseSettings, ...payload }) as never);
   });
 
-  it('renders all 7 fields with overridden vs .env default state', async () => {
+  it('renders all 8 fields with overridden vs .env default state', async () => {
     renderSettings();
     expect(await screen.findByText('Protect Stream Defaults')).toBeInTheDocument();
 
@@ -71,6 +72,7 @@ describe('ProtectStreamSettings', () => {
     expect(screen.getByTestId('protect-stream-ring_seconds-state')).toHaveTextContent('.env default');
     expect(screen.getByTestId('protect-stream-vlm_frames-state')).toHaveTextContent('Overridden');
     expect(screen.getByTestId('protect-stream-vlm_window_seconds-state')).toHaveTextContent('.env default');
+    expect(screen.getByTestId('protect-stream-vlm_anchor_offset_seconds-state')).toHaveTextContent('.env default');
 
     expect(screen.getByLabelText('Sample rate')).toHaveValue(1.5);
     expect(screen.getByLabelText('Frames per VLM call')).toHaveValue(4);

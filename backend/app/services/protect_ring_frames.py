@@ -41,6 +41,12 @@ MAX_WINDOW_WAIT_SECONDS = 4.0
 # retained ring (ring stalled or oldest packets evicted). A larger gap means
 # the ring does not cover this event, and the caller falls back as before.
 MAX_ANCHOR_SHIFT_SECONDS = 3.0
+# A Protect peak is trusted only when it lies within the event: this far before
+# the start or after the end, or, when the end is unknown, at most
+# PEAK_MAX_AFTER_START_SECONDS after the start. Anything else is bad data (or a
+# clock mix-up) and the start/end rules are used instead.
+PEAK_TOLERANCE_SECONDS = 2.0
+PEAK_MAX_AFTER_START_SECONDS = 30.0
 WINDOW_WAIT_POLL_SECONDS = 0.1
 # Hard bound on one decode (runs on a worker thread).
 EXTRACT_TIMEOUT_SECONDS = 5.0
@@ -107,6 +113,33 @@ def _optional_epoch(value: Any) -> Optional[float]:
     return None if value is None else _epoch(value)
 
 
+def peak_is_plausible(peak: float, start: Optional[float], end: Optional[float]) -> bool:
+    """Whether ``peak`` lies inside the event ``[start, end]`` (with tolerance).
+
+    ``end`` is only used when it is after ``start`` (see :func:`select_anchor`).
+    With neither bound there is nothing to check against and the peak is used.
+    """
+    end = _usable_end(start, end)
+    tol = PEAK_TOLERANCE_SECONDS
+    if start is not None and end is not None:
+        return start - tol <= peak <= end + tol
+    if start is not None:
+        return start - tol <= peak <= start + PEAK_MAX_AFTER_START_SECONDS
+    if end is not None:
+        return end - PEAK_MAX_AFTER_START_SECONDS <= peak <= end + tol
+    return True
+
+
+def _usable_end(start: Optional[float], end: Optional[float]) -> Optional[float]:
+    """``end`` unless it is before ``start`` (bad data, treated as unknown).
+    ``end == start`` is kept: a zero-length point event."""
+    if end is None:
+        return None
+    if start is not None and end < start:
+        return None
+    return end
+
+
 def select_anchor(
     *,
     event_ts: float,
@@ -118,10 +151,15 @@ def select_anchor(
 ) -> Tuple[float, str]:
     """Pick the time the VLM window is centred on. Returns ``(epoch, source)``.
 
-    * ``peak``: Protect's best-detection time. Used as is.
+    * ``peak``: Protect's best-detection time. Used as is when it lies inside
+      the event (:func:`peak_is_plausible`); an implausible peak is ignored and
+      the rules below apply.
     * ``start`` (no peak): ``start + offset``, pulled back to the middle of
       ``[start, end]`` when the event already ended sooner than that, so a short
-      event is sampled inside itself rather than after it.
+      event is sampled inside itself rather than after it. ``end == start`` is a
+      zero-length point event: the anchor is the start itself (no offset, since
+      there is no later moment in the event to move to). ``end < start`` is bad
+      data and is treated as an unknown end.
     * ``end`` only: ``end - window / 2``, so the window finishes at the end.
     * nothing: ``event_ts + offset`` (a state-change event has no detection
       timing, so "now" is the detection time).
@@ -129,11 +167,12 @@ def select_anchor(
     ``offset`` is clamped to be non-negative; 0 reproduces centring on the start.
     """
     offset = max(0.0, float(offset or 0.0))
-    if peak is not None:
+    end = _usable_end(start, end)
+    if peak is not None and peak_is_plausible(peak, start, end):
         return float(peak), ANCHOR_PEAK
     if start is not None:
         anchor = start + offset
-        if end is not None and end > start:
+        if end is not None:
             anchor = min(anchor, start + (end - start) / 2.0)
         return anchor, (ANCHOR_START_OFFSET if anchor > start else ANCHOR_START)
     if end is not None:

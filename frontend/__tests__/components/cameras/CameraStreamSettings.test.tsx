@@ -44,6 +44,7 @@ const resolved = (overrides: Partial<ResolvedStreamConfig> = {}): ResolvedStream
   ring_seconds: 10,
   vlm_frames: 1,
   vlm_window_seconds: 3.0,
+  vlm_anchor_offset_seconds: 1.5,
   trigger_source: 'protect_smart_detect',
   frame_max_side: 1280,
   sources: {
@@ -54,6 +55,7 @@ const resolved = (overrides: Partial<ResolvedStreamConfig> = {}): ResolvedStream
     ring_seconds: 'env',
     vlm_frames: 'env',
     vlm_window_seconds: 'env',
+    vlm_anchor_offset_seconds: 'env',
     trigger_source: 'env',
   },
   inherited: true,
@@ -182,6 +184,7 @@ describe('CameraStreamSettings', () => {
             ring_seconds: 'env',
             vlm_frames: 'camera',
             vlm_window_seconds: 'env',
+            vlm_anchor_offset_seconds: 'env',
           },
         })
       )
@@ -233,6 +236,54 @@ describe('CameraStreamSettings', () => {
     expect(apiClient.cameras.update).not.toHaveBeenCalled();
     // Status is re-fetched so effective values refresh.
     await waitFor(() => expect(apiClient.cameras.getStreamStatus).toHaveBeenCalledTimes(2));
+  });
+
+  it('keeps keys the card does not manage when saving another field (M1)', async () => {
+    const stored = { trigger_source: 'protect_smart_detect', future_key: 9 } as never;
+    vi.mocked(apiClient.protect.updateCameraStreamConfig).mockResolvedValue({
+      camera_id: 'cam-1',
+      protect_camera_id: 'pcam-1',
+      name: 'Test Camera',
+      stream_config: stored,
+      effective_stream_config: resolved({ inherited: false }),
+    });
+    const { user } = renderWithClient(
+      <CameraStreamSettings camera={protectCamera({ stream_config: { ring_enabled: true, future_key: 9 } as never })} />
+    );
+    await screen.findByTestId('stream-status-disabled');
+
+    await user.type(screen.getByLabelText('Frames per VLM call override'), '4');
+    await user.click(screen.getByRole('button', { name: 'Save overrides' }));
+    await waitFor(() =>
+      expect(apiClient.protect.updateCameraStreamConfig).toHaveBeenCalledWith('ctrl-1', 'pcam-1', {
+        ring_enabled: true,
+        vlm_frames: 4,
+        future_key: 9,
+      })
+    );
+  });
+
+  it('saves the VLM frame offset override and keeps it on later saves', async () => {
+    vi.mocked(apiClient.protect.updateCameraStreamConfig).mockResolvedValue({
+      camera_id: 'cam-1',
+      protect_camera_id: 'pcam-1',
+      name: 'Test Camera',
+      stream_config: { ring_enabled: true, vlm_anchor_offset_seconds: 3 },
+      effective_stream_config: resolved({ inherited: false, vlm_anchor_offset_seconds: 3 }),
+    });
+    const { user } = renderWithClient(
+      <CameraStreamSettings camera={protectCamera({ stream_config: { ring_enabled: true } })} />
+    );
+    await screen.findByTestId('stream-status-disabled');
+
+    await user.type(screen.getByLabelText('VLM frame offset override'), '3');
+    await user.click(screen.getByRole('button', { name: 'Save overrides' }));
+    await waitFor(() =>
+      expect(apiClient.protect.updateCameraStreamConfig).toHaveBeenCalledWith('ctrl-1', 'pcam-1', {
+        ring_enabled: true,
+        vlm_anchor_offset_seconds: 3,
+      })
+    );
   });
 
   it('rejects out-of-range overrides', async () => {

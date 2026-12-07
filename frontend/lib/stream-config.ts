@@ -22,6 +22,8 @@ export const VLM_FRAMES_MIN = 1;
 export const VLM_FRAMES_MAX = 8;
 export const VLM_WINDOW_MIN = 0.5;
 export const VLM_WINDOW_MAX = 10.0;
+export const VLM_ANCHOR_OFFSET_MIN = 0;
+export const VLM_ANCHOR_OFFSET_MAX = 5.0;
 
 export interface StreamSelectOption {
   value: string;
@@ -134,6 +136,18 @@ export const STREAM_FIELDS: StreamFieldMeta[] = [
     integer: false,
     unit: 's',
   },
+  {
+    field: 'vlm_anchor_offset_seconds',
+    systemKey: 'vlm_anchor_offset_seconds',
+    kind: 'number',
+    label: 'VLM frame offset',
+    description: `When Protect gives no detection peak, centre the frames this many seconds after the event start (${VLM_ANCHOR_OFFSET_MIN}–${VLM_ANCHOR_OFFSET_MAX} s; 0 = at the start).`,
+    min: VLM_ANCHOR_OFFSET_MIN,
+    max: VLM_ANCHOR_OFFSET_MAX,
+    step: 0.5,
+    integer: false,
+    unit: 's',
+  },
 ];
 
 export const SYSTEM_STREAM_SETTING_KEYS: SystemStreamSettingKey[] = STREAM_FIELDS.map((m) => m.systemKey);
@@ -196,7 +210,7 @@ export function validateDraft(draft: StreamDraft): Partial<Record<EditableStream
   return errors;
 }
 
-/** Draft from the 7 system settings (null = not overridden). */
+/** Draft from the 8 system settings (null = not overridden). */
 export function draftFromSystemSettings(settings: Partial<SystemStreamSettings> | null | undefined): StreamDraft {
   const draft = {} as StreamDraft;
   for (const meta of STREAM_FIELDS) {
@@ -215,7 +229,7 @@ export function draftFromCameraConfig(config: CameraStreamConfig | null | undefi
 }
 
 /**
- * Minimal PUT /system/settings body for the 7 stream overrides.
+ * Minimal PUT /system/settings body for the 8 stream overrides.
  *
  * Only fields whose value changed are included. A field changed back to "use
  * the .env default" is sent as an explicit `null` (the backend deletes the
@@ -239,8 +253,10 @@ export function buildSystemStreamPayload(
  * Per-camera override to store, or `null` to inherit everything.
  *
  * The backend replaces the stored override, so the body carries every field
- * that should stay overridden. A stored `trigger_source` (not editable here)
- * is preserved.
+ * that should stay overridden. Stored keys this card does not manage
+ * (`trigger_source`, and any field a newer backend or the API added) are
+ * preserved as-is so a save never silently wipes them. Null/undefined values
+ * are dropped (null means inherit).
  */
 export function buildCameraStreamConfigPayload(
   draft: StreamDraft,
@@ -257,7 +273,13 @@ export function buildCameraStreamConfigPayload(
     }
     if (parsed.value !== null) config[meta.field] = parsed.value;
   }
-  if (existing?.trigger_source) config.trigger_source = existing.trigger_source;
+  if (existing) {
+    const managed = new Set<string>(STREAM_FIELDS.map((meta) => meta.field));
+    for (const [key, value] of Object.entries(existing)) {
+      if (managed.has(key) || value === null || value === undefined) continue;
+      config[key] = value as StreamValue;
+    }
+  }
   return Object.keys(config).length > 0 ? (config as CameraStreamConfig) : null;
 }
 

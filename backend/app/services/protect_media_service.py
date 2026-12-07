@@ -116,6 +116,8 @@ class ProtectMediaService:
                 camera_name,
                 timing.peak or timing.start or event_timestamp,
                 wait_for_window=not is_doorbell_ring,
+                timing=timing,
+                apply_anchor_offset=not is_doorbell_ring,
             )
 
         # Prefer Protect's detection-time thumbnail. A live snapshot is the fallback.
@@ -193,6 +195,8 @@ class ProtectMediaService:
         camera_name: str,
         anchor_time: datetime,
         wait_for_window: bool = True,
+        timing: Optional[object] = None,
+        apply_anchor_offset: bool = True,
     ) -> None:
         """Fill ``bundle.snapshot_result`` from the ring when possible. Never
         raises; leaves the bundle untouched on any miss."""
@@ -204,7 +208,15 @@ class ProtectMediaService:
                 log_ring_attempt,
             )
 
-            attempt = await capture_event_frames(camera, anchor_time, wait_for_window=wait_for_window)
+            attempt = await capture_event_frames(
+                camera,
+                getattr(timing, "anchor", None) or anchor_time,
+                wait_for_window=wait_for_window,
+                peak=getattr(timing, "peak", None),
+                start=getattr(timing, "start", None),
+                end=getattr(timing, "end", None),
+                apply_anchor_offset=apply_anchor_offset,
+            )
             if attempt.reason == "disabled":
                 return  # master switch off: legacy flow, no telemetry
             bundle.ring_reason = attempt.reason

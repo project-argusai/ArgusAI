@@ -392,6 +392,10 @@ class Settings(BaseSettings):
     # Frames per VLM call taken from the ring around the detection time.
     VLM_WINDOW_SECONDS: float = Field(default=1.0, ge=0.5, le=10.0)
     VLM_FRAMES: int = Field(default=1, ge=1, le=8)
+    # When Protect gives no detection peak, the VLM window is centred this many
+    # seconds after the event start (or after "now" for state-change events),
+    # so it lands once the subject is in view. 0 restores start-centred frames.
+    VLM_ANCHOR_OFFSET_SECONDS: float = Field(default=1.5, ge=0.0, le=5.0)
     # Long side of the stored detection-time key frame (replaces 320x180 thumbs).
     VLM_FRAME_MAX_SIDE: int = Field(default=1280, ge=320, le=2048)
     # Structured-output mode for the OpenAI-compatible local server.

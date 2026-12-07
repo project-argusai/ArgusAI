@@ -26,6 +26,7 @@ SAMPLE_FPS_MIN, SAMPLE_FPS_MAX = 0.5, 2.0
 RING_SECONDS_MIN, RING_SECONDS_MAX = 2, 30
 VLM_FRAMES_MIN, VLM_FRAMES_MAX = 1, 8
 VLM_WINDOW_MIN, VLM_WINDOW_MAX = 0.5, 10.0
+VLM_ANCHOR_OFFSET_MIN, VLM_ANCHOR_OFFSET_MAX = 0.0, 5.0
 
 STREAM_CONFIG_FIELDS = (
     "stream_channel",
@@ -35,6 +36,7 @@ STREAM_CONFIG_FIELDS = (
     "ring_seconds",
     "vlm_frames",
     "vlm_window_seconds",
+    "vlm_anchor_offset_seconds",
     "trigger_source",
 )
 
@@ -78,6 +80,15 @@ class CameraStreamConfig(BaseModel):
         le=VLM_WINDOW_MAX,
         description="Window around the detection time the VLM frames are taken from (0.5-10 s)",
     )
+    vlm_anchor_offset_seconds: Optional[float] = Field(
+        None,
+        ge=VLM_ANCHOR_OFFSET_MIN,
+        le=VLM_ANCHOR_OFFSET_MAX,
+        description=(
+            "Seconds after the event start the VLM window is centred when Protect gives no "
+            "detection peak (0-5 s; 0 = centre on the start)"
+        ),
+    )
     trigger_source: Optional[TriggerSource] = Field(
         None, description="What starts an analysis: protect_smart_detect"
     )
@@ -98,6 +109,7 @@ class EffectiveStreamConfig(BaseModel):
     ring_seconds: int
     vlm_frames: int = Field(..., description="Frames per VLM call, clamped to LOCAL_VLM_MAX_FRAMES")
     vlm_window_seconds: float
+    vlm_anchor_offset_seconds: float
     trigger_source: TriggerSource
     frame_max_side: int = Field(..., description="Long side of the detection-time key frame (VLM_FRAME_MAX_SIDE)")
     sources: Dict[str, ConfigSource] = Field(

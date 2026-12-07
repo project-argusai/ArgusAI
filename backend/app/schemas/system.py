@@ -293,6 +293,12 @@ Keep the summary concise (2-3 paragraphs).""",
     vlm_window_seconds: Optional[float] = Field(
         default=None, ge=0.5, le=10.0, description="Detection window for VLM frames, 0.5-10 s (unset = VLM_WINDOW_SECONDS)"
     )
+    vlm_anchor_offset_seconds: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=5.0,
+        description="Seconds after the event start the VLM window is centred when there is no detection peak, 0-5 s (unset = VLM_ANCHOR_OFFSET_SECONDS)",
+    )
 
     class Config:
         json_schema_extra = {
@@ -495,6 +501,9 @@ class SystemSettingsUpdate(BaseModel):
     vlm_frames: Optional[int] = Field(None, ge=1, le=8, description="Frames per VLM call (1-8)")
     vlm_window_seconds: Optional[float] = Field(
         None, ge=0.5, le=10.0, description="Detection window for VLM frames (0.5-10 s)"
+    )
+    vlm_anchor_offset_seconds: Optional[float] = Field(
+        None, ge=0.0, le=5.0, description="Seconds after the event start the VLM window is centred when there is no detection peak (0-5 s)"
     )
 
     # Story P11-1.1: Cloudflare Tunnel Settings

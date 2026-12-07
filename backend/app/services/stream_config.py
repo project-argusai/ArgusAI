@@ -36,6 +36,7 @@ SETTINGS_FIELD_MAP: Dict[str, str] = {
     "ring_seconds": "PROTECT_RING_SECONDS",
     "vlm_frames": "VLM_FRAMES",
     "vlm_window_seconds": "VLM_WINDOW_SECONDS",
+    "vlm_anchor_offset_seconds": "VLM_ANCHOR_OFFSET_SECONDS",
 }
 
 # Effective field -> system_settings key (written by PUT /system/settings as
@@ -48,6 +49,7 @@ SYSTEM_SETTING_KEYS: Dict[str, str] = {
     "ring_seconds": "settings_protect_ring_seconds",
     "vlm_frames": "settings_vlm_frames",
     "vlm_window_seconds": "settings_vlm_window_seconds",
+    "vlm_anchor_offset_seconds": "settings_vlm_anchor_offset_seconds",
 }
 
 

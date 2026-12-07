@@ -119,7 +119,8 @@ def test_put_full_override():
     full = {
         "stream_channel": "high", "sample_fps": 0.5, "mode": "continuous",
         "ring_enabled": True, "ring_seconds": 30, "vlm_frames": 8,
-        "vlm_window_seconds": 10.0, "trigger_source": "protect_smart_detect",
+        "vlm_window_seconds": 10.0, "vlm_anchor_offset_seconds": 5.0,
+        "trigger_source": "protect_smart_detect",
     }
     r = client.put(f"/api/v1/cameras/{cam}", json={"stream_config": full})
     assert r.status_code == 200, r.text
@@ -291,6 +292,8 @@ def test_system_settings_round_trip_and_precedence():
     {"protect_stream_sample_fps": 3},
     {"protect_stream_mode": "timer"},
     {"vlm_window_seconds": 20},
+    {"vlm_anchor_offset_seconds": 6},
+    {"vlm_anchor_offset_seconds": -1},
 ])
 def test_system_settings_invalid_stream_values_are_422(bad):
     assert client.put("/api/v1/system/settings", json=bad).status_code == 422
@@ -307,6 +310,7 @@ def test_system_settings_explicit_null_clears_override():
         "protect_ring_seconds": 15,
         "vlm_frames": 4,
         "vlm_window_seconds": 2.0,
+        "vlm_anchor_offset_seconds": 2.5,
     }
     r = client.put("/api/v1/system/settings", json=all_overrides)
     assert r.status_code == 200, r.text
@@ -360,6 +364,7 @@ def test_system_settings_explicit_null_clears_override():
         "protect_ring_enabled": None,
         "protect_ring_seconds": None,
         "vlm_window_seconds": None,
+        "vlm_anchor_offset_seconds": None,
     })
     assert r.status_code == 200, r.text
     body = r.json()

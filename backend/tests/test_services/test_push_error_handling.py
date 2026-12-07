@@ -314,3 +314,156 @@ class TestErrorLogging:
             if r.name == LOGGER:
                 blob = record_blob(r)
                 assert "FAKE-ENDPOINT" not in blob and "FAKE-TOKEN" not in blob
+
+
+LEAKY_NETWORK_MESSAGE = (
+    f"HTTPSConnectionPool(host='{FAKE_HOST}', port=443): Max retries exceeded with url: "
+    f"/wp/FAKE-ENDPOINT-abc123XYZ?token={FAKE_TOKEN} "
+    "(Caused by ConnectTimeoutError(<urllib3.connection.HTTPSConnection object>, "
+    "'Connection to push.example.invalid timed out. (connect timeout=10)'))"
+)
+
+
+def assert_no_leak(text):
+    assert text is not None
+    for needle in (FAKE_ENDPOINT, "FAKE-ENDPOINT", FAKE_TOKEN, "FAKE-TOKEN",
+                   "https://", "/wp/", "p256dh-synthetic", "auth-synthetic"):
+        assert needle not in text, text
+
+
+class TestClientSafeErrorSummary:
+    @pytest.mark.asyncio
+    @patch.object(pns.asyncio, "sleep", new_callable=AsyncMock)
+    @patch.object(pns, "webpush")
+    async def test_network_exception_error_is_class_name_only(
+            self, mock_webpush, _sleep, service, subscription):
+        mock_webpush.side_effect = requests.exceptions.ConnectTimeout(LEAKY_NETWORK_MESSAGE)
+        result = await send(service, subscription)
+        assert result.success is False
+        assert result.error == "ConnectTimeout"
+        assert_no_leak(result.error)
+
+    @pytest.mark.asyncio
+    @patch.object(pns.asyncio, "sleep", new_callable=AsyncMock)
+    @patch.object(pns, "webpush")
+    async def test_http_error_is_status_plus_short_reason(
+            self, mock_webpush, _sleep, service, subscription):
+        body = f"denied for {FAKE_ENDPOINT} {FAKE_TOKEN}"
+        mock_webpush.side_effect = push_error(403, body, "Forbidden")
+        result = await send(service, subscription)
+        assert result.error == "HTTP 403 Forbidden"
+        assert_no_leak(result.error)
+
+    @pytest.mark.asyncio
+    @patch.object(pns.asyncio, "sleep", new_callable=AsyncMock)
+    @patch.object(pns, "webpush")
+    async def test_reason_is_redacted_and_bounded(
+            self, mock_webpush, _sleep, service, subscription):
+        reason = f"Bad {FAKE_ENDPOINT} " + "x" * 500
+        mock_webpush.side_effect = push_error(400, "", reason)
+        result = await send(service, subscription)
+        assert result.error.startswith("HTTP 400 ")
+        assert len(result.error) <= len("HTTP 400 ") + 60
+        assert_no_leak(result.error)
+
+    @pytest.mark.asyncio
+    @patch.object(pns.asyncio, "sleep", new_callable=AsyncMock)
+    @patch.object(pns, "webpush")
+    async def test_webpush_exception_without_response_is_class_name(
+            self, mock_webpush, _sleep, service, subscription):
+        mock_webpush.side_effect = WebPushException(LEAKY_NETWORK_MESSAGE)
+        result = await send(service, subscription)
+        assert result.error == "WebPushException"
+
+    @pytest.mark.asyncio
+    @patch.object(pns.asyncio, "sleep", new_callable=AsyncMock)
+    @patch.object(pns, "webpush")
+    async def test_410_result_error_is_generic(
+            self, mock_webpush, _sleep, service, subscription):
+        mock_webpush.side_effect = push_error(410, FAKE_ENDPOINT, "Gone")
+        result = await send(service, subscription)
+        assert result.error == "Subscription expired/invalid (HTTP 410)"
+
+    @pytest.mark.asyncio
+    async def test_gather_exception_result_is_class_name(self, service, subscription):
+        with patch.object(service, "_send_to_subscription",
+                          new=AsyncMock(side_effect=RuntimeError(LEAKY_NETWORK_MESSAGE))):
+            results = await service.broadcast_notification(title="t", body="b")
+            event_results = await service.broadcast_event_notification(title="t", body="b")
+        for r in list(results) + list(event_results):
+            assert r.error == "RuntimeError"
+            assert_no_leak(r.error)
+
+    def test_safe_error_summary_never_uses_exception_text(self):
+        assert pns._safe_error_summary(RuntimeError(FAKE_TOKEN)) == "RuntimeError"
+        assert pns._safe_error_summary(None) == "Push delivery failed"
+        assert pns._safe_error_summary(None, 503, make_response(503)) == "HTTP 503"
+
+
+class TestCleanupFailuresDoNotRaise:
+    @pytest.mark.asyncio
+    @patch.object(pns.asyncio, "sleep", new_callable=AsyncMock)
+    @patch.object(pns, "webpush")
+    async def test_failed_delete_commit_rolls_back_and_returns(
+            self, mock_webpush, _sleep, service, subscription, db_session, caplog):
+        caplog.set_level(logging.DEBUG, logger=LOGGER)
+        sub_id = subscription.id
+        mock_webpush.side_effect = push_error(410, "", "Gone")
+        real_rollback = db_session.rollback
+        with patch.object(db_session, "commit",
+                          side_effect=RuntimeError(f"db down {FAKE_ENDPOINT}")), \
+             patch.object(db_session, "rollback", side_effect=real_rollback) as rb:
+            result = await send(service, subscription)
+        assert result.success is False and result.status_code == 410
+        assert result.subscription_id == sub_id
+        assert mock_webpush.call_count == 1
+        rb.assert_called()
+        # Rolled back: session still usable and the row was not removed.
+        assert exists(db_session, sub_id)
+        logged = [r for r in caplog.records if r.getMessage() == "Failed to remove invalid subscription"]
+        assert logged and logged[0].error_type == "RuntimeError"
+        for r in caplog.records:
+            if r.name == LOGGER:
+                assert_no_leak(record_blob(r))
+
+    @pytest.mark.asyncio
+    @patch.object(pns.asyncio, "sleep", new_callable=AsyncMock)
+    @patch.object(pns, "webpush")
+    async def test_rollback_failure_is_swallowed(
+            self, mock_webpush, _sleep, service, subscription, db_session):
+        mock_webpush.side_effect = push_error(404, "", "Not Found")
+        with patch.object(db_session, "commit", side_effect=RuntimeError("x")), \
+             patch.object(db_session, "rollback", side_effect=RuntimeError("y")):
+            result = await send(service, subscription)
+        assert result.success is False and result.status_code == 404
+
+    @pytest.mark.asyncio
+    @patch.object(pns.asyncio, "sleep", new_callable=AsyncMock)
+    @patch.object(pns, "webpush")
+    async def test_failed_last_used_commit_does_not_retry_or_fail_delivery(
+            self, mock_webpush, mock_sleep, service, subscription, db_session):
+        mock_webpush.return_value = MagicMock()
+        with patch.object(db_session, "commit", side_effect=RuntimeError("db down")):
+            result = await send(service, subscription)
+        assert result.success is True and result.retries == 0
+        assert mock_webpush.call_count == 1  # no duplicate notification
+        mock_sleep.assert_not_called()
+
+
+class TestSanitizerNeverMasksSendError:
+    @pytest.mark.asyncio
+    @patch.object(pns.asyncio, "sleep", new_callable=AsyncMock)
+    @patch.object(pns, "webpush")
+    async def test_sanitizer_failure_keeps_original_status(
+            self, mock_webpush, _sleep, service, subscription):
+        mock_webpush.side_effect = push_error(403, "body", "Forbidden")
+        with patch.object(pns, "_redact_text", side_effect=RuntimeError("sanitizer bug")):
+            result = await send(service, subscription)
+        assert result.success is False
+        assert result.status_code == 403
+        assert result.error == "HTTP 403"  # reason dropped, still safe
+        assert mock_webpush.call_count == 1
+
+    def test_sanitize_detail_returns_none_on_internal_error(self):
+        with patch.object(pns, "_redact_text", side_effect=RuntimeError("boom")):
+            assert pns._sanitize_push_error_detail(make_response(500, "b", "r")) is None

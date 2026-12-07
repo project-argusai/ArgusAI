@@ -211,29 +211,13 @@ def _http_status(response: Any) -> Optional[int]:
     return status if isinstance(status, int) and not isinstance(status, bool) else None
 
 
-def _sanitize_push_error_detail(
-    response: Any, subscription: Optional[PushSubscription] = None
-) -> Optional[str]:
-    """Short, log-safe summary of a push service error response.
+def _redact_text(text: str, subscription: Optional[PushSubscription] = None) -> Optional[str]:
+    """Redact, collapse and truncate untrusted text for logs / API responses.
 
-    Built from the response's HTTP reason phrase and body only (never from the
-    exception text, which can embed request details). URLs, the subscription's
-    own endpoint/keys, and long token-like strings are redacted, control
-    characters are collapsed, and the result is truncated (#728).
+    Removes the subscription's own endpoint (and its token-bearing path tail),
+    its keys, any URL, and long token-like strings; collapses whitespace and
+    non-printable characters; truncates to MAX_LOGGED_ERROR_DETAIL_CHARS.
     """
-    if response is None:
-        return None
-    parts = []
-    reason = getattr(response, "reason", None)
-    if isinstance(reason, str) and reason:
-        parts.append(reason)
-    body = getattr(response, "text", None)
-    if isinstance(body, str) and body:
-        parts.append(body)
-    if not parts:
-        return None
-    text = " ".join(parts)
-
     secrets = []
     if subscription is not None:
         endpoint = getattr(subscription, "endpoint", None)
@@ -255,6 +239,64 @@ def _sanitize_push_error_detail(
     if len(text) > MAX_LOGGED_ERROR_DETAIL_CHARS:
         text = text[:MAX_LOGGED_ERROR_DETAIL_CHARS] + "..."
     return text or None
+
+
+def _sanitize_push_error_detail(
+    response: Any, subscription: Optional[PushSubscription] = None
+) -> Optional[str]:
+    """Short, log-safe summary of a push service error response.
+
+    Built from the response's HTTP reason phrase and body only (never from the
+    exception text, which can embed request details). Never raises: a failure
+    here must not mask the original send error.
+    """
+    try:
+        if response is None:
+            return None
+        parts = []
+        reason = getattr(response, "reason", None)
+        if isinstance(reason, str) and reason:
+            parts.append(reason)
+        body = getattr(response, "text", None)
+        if isinstance(body, str) and body:
+            parts.append(body)
+        if not parts:
+            return None
+        return _redact_text(" ".join(parts), subscription)
+    except Exception:
+        return None
+
+
+def _safe_error_summary(
+    exc: Optional[BaseException],
+    status_code: Optional[int] = None,
+    response: Any = None,
+    subscription: Optional[PushSubscription] = None,
+) -> str:
+    """Client-safe error string for ``NotificationResult.error``.
+
+    ``HTTP <status> <reason>`` when the push service answered, otherwise the
+    exception class name (e.g. ``ConnectTimeout``). Never ``str(exc)``: requests
+    and pywebpush messages can embed the endpoint URL, whose path is a
+    per-device capability token. This value reaches ``POST /push/test`` clients.
+    """
+    try:
+        if status_code is not None:
+            summary = f"HTTP {status_code}"
+            reason = getattr(response, "reason", None) if response is not None else None
+            if isinstance(reason, str) and reason:
+                try:
+                    safe_reason = _redact_text(reason, subscription)
+                except Exception:
+                    safe_reason = None  # keep the status; drop the reason
+                if safe_reason:
+                    summary += f" {safe_reason[:60]}"
+            return summary
+        if exc is not None:
+            return type(exc).__name__
+    except Exception:
+        pass
+    return "Push delivery failed"
 
 
 def _retry_after_seconds(response: Any) -> Optional[float]:
@@ -490,7 +532,7 @@ class PushNotificationService:
                 notification_results.append(NotificationResult(
                     subscription_id=subscriptions[i].id,
                     success=False,
-                    error=str(result)
+                    error=_safe_error_summary(result)
                 ))
             else:
                 notification_results.append(result)
@@ -617,7 +659,7 @@ class PushNotificationService:
                 notification_results.append(NotificationResult(
                     subscription_id=send_list[i][0].id,
                     success=False,
-                    error=str(result)
+                    error=_safe_error_summary(result)
                 ))
             else:
                 notification_results.append(result)
@@ -636,6 +678,13 @@ class PushNotificationService:
         )
 
         return notification_results
+
+    def _rollback_quietly(self) -> None:
+        """Roll back the session, swallowing any rollback error."""
+        try:
+            self.db.rollback()
+        except Exception:
+            logger.error("Session rollback failed after push cleanup error")
 
     async def _send_to_subscription(
         self,
@@ -744,8 +793,20 @@ class PushNotificationService:
                 await loop.run_in_executor(None, send_push)
 
                 # Success - update last_used_at
-                subscription.last_used_at = datetime.now(timezone.utc)
-                self.db.commit()
+                # The push was delivered. A failed bookkeeping write must not turn
+                # into a retry (duplicate notification) or a reported failure.
+                try:
+                    subscription.last_used_at = datetime.now(timezone.utc)
+                    self.db.commit()
+                except Exception as commit_error:
+                    self._rollback_quietly()
+                    logger.warning(
+                        "Failed to record push delivery time",
+                        extra={
+                            "subscription_id": subscription_id,
+                            "error_type": type(commit_error).__name__,
+                        }
+                    )
 
                 # Record metrics
                 duration = time.time() - start_time
@@ -754,24 +815,24 @@ class PushNotificationService:
                 logger.info(
                     f"Push notification sent successfully",
                     extra={
-                        "subscription_id": subscription.id,
+                        "subscription_id": subscription_id,
                         "retries": retries,
                         "duration_seconds": duration
                     }
                 )
 
                 return NotificationResult(
-                    subscription_id=subscription.id,
+                    subscription_id=subscription_id,
                     success=True,
                     retries=retries
                 )
 
             except WebPushException as e:
-                last_error = str(e)  # returned in NotificationResult; never logged
                 last_error_type = type(e).__name__
                 # NOT ``if e.response``: a requests.Response is falsy for 4xx/5xx.
                 response = getattr(e, "response", None)
                 last_status_code = _http_status(response)
+                last_error = _safe_error_summary(e, last_status_code, response, subscription)
                 error_detail = _sanitize_push_error_detail(response, subscription)
                 last_error_detail = error_detail
 
@@ -790,8 +851,22 @@ class PushNotificationService:
                             "error_detail": error_detail,
                         }
                     )
-                    self.db.delete(subscription)
-                    self.db.commit()
+                    try:
+                        self.db.delete(subscription)
+                        self.db.commit()
+                    except Exception as cleanup_error:
+                        # Never raise out of the send path: roll back so the shared
+                        # session stays usable; the dead subscription is retried
+                        # (and deleted) on the next send. Class name only (#728).
+                        self._rollback_quietly()
+                        logger.error(
+                            "Failed to remove invalid subscription",
+                            extra={
+                                "subscription_id": subscription_id,
+                                "status_code": last_status_code,
+                                "error_type": type(cleanup_error).__name__,
+                            }
+                        )
 
                     return NotificationResult(
                         subscription_id=subscription_id,
@@ -836,11 +911,11 @@ class PushNotificationService:
                     break
 
             except Exception as e:
-                last_error = str(e)  # returned in NotificationResult; never logged
+                last_error = _safe_error_summary(e)
                 last_error_type = type(e).__name__
                 logger.error(
                     "Unexpected error sending push notification",
-                    extra={"subscription_id": subscription.id, "error_type": last_error_type}
+                    extra={"subscription_id": subscription_id, "error_type": last_error_type}
                 )
 
                 if retries < MAX_RETRIES:

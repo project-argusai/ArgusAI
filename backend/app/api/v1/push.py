@@ -176,7 +176,7 @@ async def get_vapid_key(db: Session = Depends(get_db)):
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Error getting VAPID public key: {e}", exc_info=True)
+        logger.error("Error getting VAPID public key: %s", type(e).__name__)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to retrieve VAPID public key"
@@ -341,7 +341,7 @@ async def subscribe(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Error creating push subscription: {e}", exc_info=True)
+        logger.error("Error creating push subscription: %s", type(e).__name__)
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -399,7 +399,7 @@ async def unsubscribe(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Error deleting push subscription: {e}", exc_info=True)
+        logger.error("Error deleting push subscription: %s", type(e).__name__)
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -487,7 +487,7 @@ async def list_subscriptions(
         )
 
     except Exception as e:
-        logger.error(f"Error listing push subscriptions: {e}", exc_info=True)
+        logger.error("Error listing push subscriptions: %s", type(e).__name__)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to list push subscriptions"
@@ -599,7 +599,7 @@ async def send_test_notification(
         )
 
     except Exception as e:
-        logger.error(f"Error sending test notification: {e}", exc_info=True)
+        logger.error("Error sending test notification: %s", type(e).__name__)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to send test notification"
@@ -782,7 +782,7 @@ async def get_preferences(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Error getting notification preferences: {e}", exc_info=True)
+        logger.error("Error getting notification preferences: %s", type(e).__name__)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to get notification preferences"
@@ -927,7 +927,7 @@ async def update_preferences(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Error updating notification preferences: {e}", exc_info=True)
+        logger.error("Error updating notification preferences: %s", type(e).__name__)
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

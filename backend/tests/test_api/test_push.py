@@ -349,6 +349,85 @@ class TestTestNotificationEndpoint:
         assert "2/2" in data["message"]
         assert len(data["results"]) == 2
 
+    def test_send_test_connect_timeout_does_not_leak_endpoint_or_token(self, db_session):
+        """POST /push/test: a ConnectTimeout whose message embeds the endpoint
+        URL/token must not reach the client or the logs."""
+        import logging
+        import requests as _requests
+        from app.services import push_notification_service as pns
+        from app.utils.vapid import ensure_vapid_keys
+
+        fake_endpoint = "https://push.example.invalid/wp/FAKE-ENDPOINT-abc123XYZ"
+        fake_token = "FAKE-TOKEN-zz9xq-0123456789abcdef0123456789"
+        ensure_vapid_keys(db_session)
+        db_session.add(PushSubscription(
+            endpoint=fake_endpoint, p256dh_key="p256dh-synthetic-key", auth_key="auth-synthetic-key"))
+        db_session.commit()
+
+        leaky = (f"HTTPSConnectionPool(host='push.example.invalid', port=443): Max retries "
+                 f"exceeded with url: /wp/FAKE-ENDPOINT-abc123XYZ?token={fake_token} "
+                 f"(Caused by ConnectTimeoutError('timed out. (connect timeout=10)'))")
+
+        records = []
+
+        class _Capture(logging.Handler):
+            def emit(self, record):
+                records.append(record)
+
+        handler = _Capture(level=logging.DEBUG)
+        root = logging.getLogger()
+        root.addHandler(handler)
+        try:
+            with patch.object(pns, "webpush", side_effect=_requests.exceptions.ConnectTimeout(leaky)), \
+                 patch.object(pns.asyncio, "sleep", new_callable=AsyncMock):
+                response = client.post("/api/v1/push/test")
+        finally:
+            root.removeHandler(handler)
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["success"] is False
+        assert len(data["results"]) == 1
+        assert data["results"][0]["error"] == "ConnectTimeout"
+        body = response.text
+        for needle in ("FAKE-ENDPOINT", "FAKE-TOKEN", "push.example.invalid", "https://", "/wp/"):
+            assert needle not in body, body
+        for r in records:
+            text = r.getMessage() + repr({k: v for k, v in vars(r).items()
+                                          if k not in ("args", "created", "msecs", "relativeCreated",
+                                                       "thread", "process", "exc_info", "exc_text",
+                                                       "stack_info")})
+            assert "FAKE-ENDPOINT" not in text and "FAKE-TOKEN" not in text, text
+
+    def test_send_test_unexpected_error_logs_class_only(self, db_session):
+        """The 500 path logs the exception class, never its text or a traceback."""
+        import logging
+        records = []
+
+        class _Capture(logging.Handler):
+            def emit(self, record):
+                records.append(record)
+
+        handler = _Capture(level=logging.ERROR)
+        logging.getLogger("app.api.v1.push").addHandler(handler)
+        try:
+            with patch('app.api.v1.push.PushNotificationService') as mock_service_class:
+                mock_service = MagicMock()
+                mock_service_class.return_value = mock_service
+                mock_service.broadcast_notification = AsyncMock(
+                    side_effect=RuntimeError("boom https://push.example.invalid/wp/FAKE-ENDPOINT-1 FAKE-TOKEN-1"))
+                response = client.post("/api/v1/push/test")
+        finally:
+            logging.getLogger("app.api.v1.push").removeHandler(handler)
+
+        assert response.status_code == 500
+        assert response.json()["detail"] == "Failed to send test notification"
+        assert records
+        for r in records:
+            assert r.exc_info is None
+            assert "FAKE-ENDPOINT" not in r.getMessage() and "FAKE-TOKEN" not in r.getMessage()
+        assert any("RuntimeError" in r.getMessage() for r in records)
+
     def test_send_test_partial_success(self, db_session):
         """POST reports partial success when some notifications fail."""
         # Create test subscription

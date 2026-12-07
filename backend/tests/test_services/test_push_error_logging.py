@@ -101,7 +101,7 @@ class TestBroadcastExceptionPaths:
                           new=AsyncMock(side_effect=LeakyError(LEAKY_MESSAGE))):
             results = await service.broadcast_event_notification(title="t", body="b")
         assert len(results) == 1 and results[0].success is False
-        assert results[0].error == LEAKY_MESSAGE  # returned value unchanged
+        assert results[0].error == "LeakyError"  # sanitized: class name, never str(e)
         _assert_clean(capture, "LeakyError")
 
     @pytest.mark.asyncio
@@ -125,7 +125,7 @@ class TestPerSubscriptionSend:
         service = pns.PushNotificationService(db_session)
         result = await service.send_notification(subscription_id=subscription.id,
                                                  title="t", body="b")
-        assert result.success is False and result.error == LEAKY_MESSAGE
+        assert result.success is False and result.error == "LeakyError"
         _assert_clean(capture, "LeakyError")
 
     @pytest.mark.asyncio

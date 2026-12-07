@@ -2,7 +2,7 @@
  * Protect stream configuration types (#691 Phase 3 PR4).
  *
  * Mirrors backend/app/schemas/stream_config.py (CameraStreamConfig,
- * EffectiveStreamConfig, StreamStatusResponse) and the 7 runtime-overridable
+ * EffectiveStreamConfig, StreamStatusResponse) and the 8 runtime-overridable
  * Protect stream fields on SystemSettings / SystemSettingsUpdate.
  */
 
@@ -33,6 +33,7 @@ export interface CameraStreamConfig {
   ring_seconds?: number | null;
   vlm_frames?: number | null;
   vlm_window_seconds?: number | null;
+  vlm_anchor_offset_seconds?: number | null;
   trigger_source?: StreamTriggerSource | null;
 }
 
@@ -51,6 +52,7 @@ export interface ResolvedStreamConfig {
   /** Frames per VLM call, clamped to LOCAL_VLM_MAX_FRAMES. */
   vlm_frames: number;
   vlm_window_seconds: number;
+  vlm_anchor_offset_seconds: number;
   trigger_source: StreamTriggerSource;
   /** Long side of the detection-time key frame (VLM_FRAME_MAX_SIDE). */
   frame_max_side: number;
@@ -87,7 +89,7 @@ export interface ProtectCameraStreamConfigData {
 }
 
 /**
- * The 7 runtime-overridable global Protect stream defaults on
+ * The 8 runtime-overridable global Protect stream defaults on
  * GET/PUT /api/v1/system/settings. `null` means "not overridden" (the .env
  * default applies). In PUT, an explicit `null` clears a stored override and an
  * omitted field is left unchanged.
@@ -100,6 +102,7 @@ export interface SystemStreamSettings {
   protect_ring_seconds: number | null;
   vlm_frames: number | null;
   vlm_window_seconds: number | null;
+  vlm_anchor_offset_seconds: number | null;
 }
 
 export type SystemStreamSettingKey = keyof SystemStreamSettings;

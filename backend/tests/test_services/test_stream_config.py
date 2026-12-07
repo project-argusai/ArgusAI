@@ -114,6 +114,8 @@ def test_override_partial():
     {"vlm_frames": 9},
     {"vlm_window_seconds": 0.2},
     {"vlm_window_seconds": 12},
+    {"vlm_anchor_offset_seconds": -0.1},
+    {"vlm_anchor_offset_seconds": 5.5},
     {"trigger_source": "yolox_tiny"},
     {"unknown_key": 1},
 ])
@@ -150,6 +152,7 @@ def test_null_column_inherits_everything():
     assert (eff.stream_channel, eff.sample_fps, eff.mode) == ("low", 1.0, "motion_gated")
     assert (eff.ring_enabled, eff.ring_seconds) == (False, 10)
     assert (eff.vlm_frames, eff.vlm_window_seconds) == (1, 1.0)
+    assert eff.vlm_anchor_offset_seconds == 1.5
     assert eff.trigger_source == "protect_smart_detect"
     assert eff.frame_max_side == 1280
     assert set(eff.sources.values()) == {"env"}
@@ -169,7 +172,8 @@ def test_full_override():
     full = {
         "stream_channel": "high", "sample_fps": 2.0, "mode": "continuous",
         "ring_enabled": True, "ring_seconds": 20, "vlm_frames": 8,
-        "vlm_window_seconds": 4.0, "trigger_source": "protect_smart_detect",
+        "vlm_window_seconds": 4.0, "vlm_anchor_offset_seconds": 2.5,
+        "trigger_source": "protect_smart_detect",
     }
     eff = resolve_stream_config(full, _settings())
     for key, value in full.items():
@@ -232,3 +236,16 @@ def test_settings_service_reads_valid_stream_overrides(db_session):
 def test_serialize_malformed_json_raises_value_error():
     with pytest.raises(ValueError, match="JSON object"):
         serialize_stream_config("{not json")
+
+
+def test_anchor_offset_precedence_camera_over_system_over_env():
+    env = _settings(VLM_ANCHOR_OFFSET_SECONDS=0.5)
+    eff = resolve_stream_config(None, env)
+    assert (eff.vlm_anchor_offset_seconds, eff.sources["vlm_anchor_offset_seconds"]) == (0.5, "env")
+
+    eff = resolve_stream_config(None, env, system_overrides={"vlm_anchor_offset_seconds": 2.0})
+    assert (eff.vlm_anchor_offset_seconds, eff.sources["vlm_anchor_offset_seconds"]) == (2.0, "system")
+
+    camera = SimpleNamespace(stream_config=json.dumps({"vlm_anchor_offset_seconds": 0}))
+    eff = resolve_stream_config(camera, env, system_overrides={"vlm_anchor_offset_seconds": 2.0})
+    assert (eff.vlm_anchor_offset_seconds, eff.sources["vlm_anchor_offset_seconds"]) == (0.0, "camera")

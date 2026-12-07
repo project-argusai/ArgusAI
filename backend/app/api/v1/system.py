@@ -1794,7 +1794,8 @@ async def update_settings(
     Automatically handles type conversion and validation.
     For the Protect stream override fields (protect_stream_channel,
     protect_stream_sample_fps, protect_stream_mode, protect_ring_enabled,
-    protect_ring_seconds, vlm_frames, vlm_window_seconds), an explicit
+    protect_ring_seconds, vlm_frames, vlm_window_seconds,
+    vlm_anchor_offset_seconds), an explicit
     null deletes the stored override so the .env / declared default applies.
     Omitted fields are left unchanged.
 
@@ -1851,7 +1852,7 @@ async def update_settings(
             'auto_create_vehicles',
         }
 
-        # #691 Phase 3: the 7 Protect stream overrides are optional and default
+        # #691 Phase 3: the 8 Protect stream overrides are optional and default
         # to "unset" (the .env value). An omitted field is left alone; an
         # explicit null deletes the stored row so GET returns null again.
         STREAM_OVERRIDE_FIELDS = {
@@ -1862,6 +1863,7 @@ async def update_settings(
             "protect_ring_seconds",
             "vlm_frames",
             "vlm_window_seconds",
+            "vlm_anchor_offset_seconds",
         }
         for field_name in STREAM_OVERRIDE_FIELDS:
             if (

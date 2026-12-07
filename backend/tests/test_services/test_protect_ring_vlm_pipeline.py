@@ -57,6 +57,9 @@ def _settings(**kw):
         PROTECT_RING_ENABLED=True,
         VLM_FRAMES=1,
         VLM_WINDOW_SECONDS=1.0,
+        # These tests drive the frame path with an explicit anchor; the forward
+        # anchor offset has its own tests in test_protect_ring_anchor.py.
+        VLM_ANCHOR_OFFSET_SECONDS=0.0,
         VLM_FRAME_MAX_SIDE=1280,
         LOCAL_VLM_MAX_FRAMES=8,
     )

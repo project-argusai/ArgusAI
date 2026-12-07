@@ -17,6 +17,7 @@ notification delivery and cleanup. The getter acts more as a factory.
 import asyncio
 import json
 import logging
+import re
 import time
 from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
@@ -39,6 +40,13 @@ logger = logging.getLogger(__name__)
 MAX_RETRIES = 3
 RETRY_BASE_DELAY_SECONDS = 2  # Exponential backoff: 2s, 4s, 8s
 VAPID_CLAIMS_EMAIL = "mailto:admin@argusai.local"
+# Per-request timeout for the push service POST. pywebpush applies no timeout
+# when none is passed, so a stalled connection would pin an executor thread.
+PUSH_REQUEST_TIMEOUT_SECONDS = 10
+# Longest Retry-After we honor on HTTP 429 (seconds).
+MAX_RETRY_AFTER_SECONDS = 30
+# Max characters of push service response text kept in a log record.
+MAX_LOGGED_ERROR_DETAIL_CHARS = 200
 
 
 # ============================================================================
@@ -184,6 +192,87 @@ def _endpoint_host(endpoint: Optional[str]) -> str:
         return urlparse(endpoint).hostname or "N/A"
     except ValueError:
         return "N/A"
+
+
+_URL_RE = re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://\S+")
+_TOKEN_LIKE_RE = re.compile(r"[A-Za-z0-9_\-:]{32,}")
+
+
+def _http_status(response: Any) -> Optional[int]:
+    """HTTP status of a push service response, or None when there is none.
+
+    ``requests.Response.__bool__`` is ``Response.ok``, which is False for every
+    4xx/5xx, so ``if response`` / ``response and ...`` silently discards exactly
+    the error responses we need. Always compare against ``None`` instead.
+    """
+    if response is None:
+        return None
+    status = getattr(response, "status_code", None)
+    return status if isinstance(status, int) and not isinstance(status, bool) else None
+
+
+def _sanitize_push_error_detail(
+    response: Any, subscription: Optional[PushSubscription] = None
+) -> Optional[str]:
+    """Short, log-safe summary of a push service error response.
+
+    Built from the response's HTTP reason phrase and body only (never from the
+    exception text, which can embed request details). URLs, the subscription's
+    own endpoint/keys, and long token-like strings are redacted, control
+    characters are collapsed, and the result is truncated (#728).
+    """
+    if response is None:
+        return None
+    parts = []
+    reason = getattr(response, "reason", None)
+    if isinstance(reason, str) and reason:
+        parts.append(reason)
+    body = getattr(response, "text", None)
+    if isinstance(body, str) and body:
+        parts.append(body)
+    if not parts:
+        return None
+    text = " ".join(parts)
+
+    secrets = []
+    if subscription is not None:
+        endpoint = getattr(subscription, "endpoint", None)
+        if isinstance(endpoint, str) and endpoint:
+            secrets.append(endpoint)
+            tail = urlparse(endpoint).path.rstrip("/").rsplit("/", 1)[-1] if "/" in endpoint else ""
+            if len(tail) >= 8:
+                secrets.append(tail)
+        for attr in ("p256dh_key", "auth_key"):
+            value = getattr(subscription, attr, None)
+            if isinstance(value, str) and len(value) >= 8:
+                secrets.append(value)
+    for secret in sorted(secrets, key=len, reverse=True):
+        text = text.replace(secret, "[redacted]")
+    text = _URL_RE.sub("[url]", text)
+    text = _TOKEN_LIKE_RE.sub("[redacted]", text)
+    text = " ".join(text.split())  # collapse whitespace/control chars
+    text = "".join(ch for ch in text if ch.isprintable())
+    if len(text) > MAX_LOGGED_ERROR_DETAIL_CHARS:
+        text = text[:MAX_LOGGED_ERROR_DETAIL_CHARS] + "..."
+    return text or None
+
+
+def _retry_after_seconds(response: Any) -> Optional[float]:
+    """Numeric Retry-After header from a response, capped; None if absent/invalid."""
+    headers = getattr(response, "headers", None)
+    try:
+        raw = headers.get("Retry-After") if headers is not None else None
+    except Exception:
+        return None
+    if not isinstance(raw, (str, int, float)):
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    if value < 0:
+        return None
+    return min(value, float(MAX_RETRY_AFTER_SECONDS))
 
 
 class PushSendResults(list):
@@ -611,10 +700,15 @@ class PushNotificationService:
         # Get subscription info in pywebpush format
         subscription_info = subscription.get_subscription_info()
 
+        # Capture identifiers up front: the ORM object is deleted on 404/410.
+        subscription_id = subscription.id
+        endpoint_host = _endpoint_host(subscription.endpoint)
+
         retries = 0
         last_error = None
         last_error_type = None
         last_status_code = None
+        last_error_detail = None
         start_time = time.time()
 
         # Create Vapid instance from PEM key once (outside retry loop)
@@ -644,6 +738,7 @@ class PushNotificationService:
                         data=payload_json,
                         vapid_claims=vapid_claims,
                         vapid_private_key=vapid_instance,  # Pass the Vapid instance
+                        timeout=PUSH_REQUEST_TIMEOUT_SECONDS,
                     )
 
                 await loop.run_in_executor(None, send_push)
@@ -674,7 +769,11 @@ class PushNotificationService:
             except WebPushException as e:
                 last_error = str(e)  # returned in NotificationResult; never logged
                 last_error_type = type(e).__name__
-                last_status_code = e.response.status_code if e.response else None
+                # NOT ``if e.response``: a requests.Response is falsy for 4xx/5xx.
+                response = getattr(e, "response", None)
+                last_status_code = _http_status(response)
+                error_detail = _sanitize_push_error_detail(response, subscription)
+                last_error_detail = error_detail
 
                 # Check if subscription is invalid/expired (should not retry)
                 if last_status_code in (404, 410):
@@ -685,32 +784,50 @@ class PushNotificationService:
                     logger.warning(
                         f"Removing invalid subscription (HTTP {last_status_code})",
                         extra={
-                            "subscription_id": subscription.id,
-                            "status_code": last_status_code
+                            "subscription_id": subscription_id,
+                            "status_code": last_status_code,
+                            "endpoint_host": endpoint_host,
+                            "error_detail": error_detail,
                         }
                     )
                     self.db.delete(subscription)
                     self.db.commit()
 
                     return NotificationResult(
-                        subscription_id=subscription.id,
+                        subscription_id=subscription_id,
                         success=False,
                         error=f"Subscription expired/invalid (HTTP {last_status_code})",
                         status_code=last_status_code,
                         retries=retries
                     )
 
-                # Retry for transient errors (5xx, network issues)
+                # Other 4xx are permanent for this request (bad VAPID credentials,
+                # payload too large, ...): retrying cannot help. 429 is the one
+                # transient 4xx and is retried with backoff.
+                if (
+                    last_status_code is not None
+                    and 400 <= last_status_code < 500
+                    and last_status_code != 429
+                ):
+                    break
+
+                # Retry for transient errors (429, 5xx, network issues)
                 if retries < MAX_RETRIES:
                     delay = RETRY_BASE_DELAY_SECONDS * (2 ** retries)
+                    if last_status_code == 429:
+                        retry_after = _retry_after_seconds(response)
+                        if retry_after is not None:
+                            delay = max(delay, retry_after)
                     logger.warning(
                         f"Push notification failed, retrying in {delay}s",
                         extra={
-                            "subscription_id": subscription.id,
+                            "subscription_id": subscription_id,
                             "attempt": retries + 1,
                             "max_retries": MAX_RETRIES,
                             "error_type": last_error_type,
-                            "status_code": last_status_code
+                            "status_code": last_status_code,
+                            "endpoint_host": endpoint_host,
+                            "error_detail": error_detail,
                         }
                     )
                     await asyncio.sleep(delay)
@@ -737,18 +854,27 @@ class PushNotificationService:
         duration = time.time() - start_time
         record_push_notification_sent("failure", duration)
 
+        if retries >= MAX_RETRIES:
+            failure_message = f"Push notification failed after {MAX_RETRIES} retries"
+        else:
+            failure_message = (
+                f"Push notification failed, not retrying (HTTP {last_status_code})"
+            )
         logger.error(
-            f"Push notification failed after {MAX_RETRIES} retries",
+            failure_message,
             extra={
-                "subscription_id": subscription.id,
+                "subscription_id": subscription_id,
                 "error_type": last_error_type,
                 "status_code": last_status_code,
+                "endpoint_host": endpoint_host,
+                "error_detail": last_error_detail,
+                "retries": retries,
                 "duration_seconds": duration
             }
         )
 
         return NotificationResult(
-            subscription_id=subscription.id,
+            subscription_id=subscription_id,
             success=False,
             error=last_error,
             status_code=last_status_code,

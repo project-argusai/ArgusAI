@@ -62,6 +62,9 @@ class LocalVLMConfig:
     max_image_side: int = 1024
     max_pending: int = 4
     allow_remote: bool = False
+    # #691 Phase 3 PR5: server kind (ollama | mlx) and structured output mode.
+    backend: str = "ollama"
+    response_format: str = "json_object"
 
     @classmethod
     def from_settings(cls) -> "LocalVLMConfig":
@@ -75,7 +78,27 @@ class LocalVLMConfig:
             max_image_side=int(settings.LOCAL_VLM_MAX_IMAGE_SIDE),
             max_pending=int(settings.LOCAL_VLM_MAX_PENDING),
             allow_remote=bool(settings.LOCAL_VLM_ALLOW_REMOTE),
+            backend=str(getattr(settings, "LOCAL_VLM_BACKEND", "ollama") or "ollama").strip().lower(),
+            response_format=str(
+                getattr(settings, "LOCAL_VLM_RESPONSE_FORMAT", "json_object") or "json_object"
+            ).strip().lower(),
         )
+
+    def backend_url_mismatch(self) -> Optional[str]:
+        """A hint when the backend and the base URL's default port disagree.
+
+        Only a warning: the port is a convention (Ollama 11434, mlx-vlm 8081),
+        not a requirement, so a mismatch never disables the local model.
+        """
+        try:
+            port = urlsplit(self.base_url).port
+        except ValueError:
+            return None
+        if self.backend == "mlx" and port == 11434:
+            return "LOCAL_VLM_BACKEND is mlx but LOCAL_VLM_BASE_URL uses the Ollama port 11434"
+        if self.backend == "ollama" and port == 8081:
+            return "LOCAL_VLM_BACKEND is ollama (default) but LOCAL_VLM_BASE_URL uses the mlx-vlm port 8081"
+        return None
 
     def problem(self) -> Optional[str]:
         """Why this config cannot be used, or None when it is usable."""
@@ -93,6 +116,8 @@ class LocalVLMConfig:
             return "base URL must not contain credentials"
         if not self.allow_remote and not is_loopback_host(parts.hostname):
             return "base URL is not loopback and LOCAL_VLM_ALLOW_REMOTE is false"
+        if self.backend not in ("ollama", "mlx"):
+            return "LOCAL_VLM_BACKEND must be ollama or mlx"
         return None
 
 
@@ -214,10 +239,19 @@ class LocalVLMFallbackService:
                 extra={"event_type": "local_vlm_config_invalid"},
             )
         elif not problem:
+            mismatch = self.config.backend_url_mismatch()
+            if mismatch:
+                logger.warning(
+                    "Local VLM backend/URL mismatch: %s",
+                    mismatch,
+                    extra={"event_type": "local_vlm_backend_url_mismatch"},
+                )
             logger.info(
-                "Local VLM fallback enabled (model=%s, timeout=%sms)",
+                "Local VLM fallback enabled (backend=%s, model=%s, timeout=%sms, response_format=%s)",
+                self.config.backend,
                 self.config.model,
                 self.config.timeout_ms,
+                self.config.response_format,
                 extra={"event_type": "local_vlm_enabled"},
             )
 
@@ -293,6 +327,8 @@ class LocalVLMFallbackService:
                 model=self.config.model,
                 max_image_side=self.config.max_image_side,
                 default_timeout_s=self.config.timeout_ms / 1000.0,
+                backend=self.config.backend,
+                response_format=self.config.response_format,
             )
         return self._provider
 

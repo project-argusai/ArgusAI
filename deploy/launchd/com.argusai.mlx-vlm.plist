@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  mlx_vlm.server for the ArgusAI local VLM (#691 Phase 3 PR5). TEMPLATE.
+
+  Single resident model: mlx-community/Qwen3-VL-4B-Instruct-4bit (preloaded
+  with the model flag). Do NOT run Ollama and mlx_vlm.server with models loaded at
+  the same time on a 16 GB Mac: two resident VLMs do not fit comfortably and
+  push the machine into swap. Before starting this service, stop Ollama's
+  model (for example "ollama stop <model>") or stop the Ollama service, and
+  stop this service before switching back to Ollama.
+
+  Replace every __PLACEHOLDER__ before installing:
+    __MLX_VLM_VENV__   virtualenv that has mlx-vlm installed, e.g. /opt/mlx-vlm/venv
+    __RUN_USER__       unprivileged macOS user that runs ArgusAI
+    __LOG_DIR__        directory for the server logs, e.g. /usr/local/var/log/argusai
+    __HF_HOME__        Hugging Face cache directory holding the model
+
+  Install (as an administrator):
+    sudo cp deploy/launchd/com.argusai.mlx-vlm.plist /Library/LaunchDaemons/
+    sudo chown root:wheel /Library/LaunchDaemons/com.argusai.mlx-vlm.plist
+    sudo chmod 644 /Library/LaunchDaemons/com.argusai.mlx-vlm.plist
+    plutil -lint /Library/LaunchDaemons/com.argusai.mlx-vlm.plist
+    sudo launchctl bootstrap system /Library/LaunchDaemons/com.argusai.mlx-vlm.plist
+
+  Then point ArgusAI at it (backend .env) and restart the backend:
+    LOCAL_VLM_BACKEND=mlx
+    LOCAL_VLM_BASE_URL=http://127.0.0.1:8081/v1
+    LOCAL_VLM_MODEL=mlx-community/Qwen3-VL-4B-Instruct-4bit
+
+  Check readiness: curl -s http://127.0.0.1:8081/v1/models
+  Stop: sudo launchctl bootout system/com.argusai.mlx-vlm
+
+  The server listens on loopback only (127.0.0.1:8081); it has no
+  authentication, so do not bind it to 0.0.0.0.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.argusai.mlx-vlm</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>__MLX_VLM_VENV__/bin/python</string>
+        <string>-m</string>
+        <string>mlx_vlm.server</string>
+        <string>--host</string>
+        <string>127.0.0.1</string>
+        <string>--port</string>
+        <string>8081</string>
+        <string>--model</string>
+        <string>mlx-community/Qwen3-VL-4B-Instruct-4bit</string>
+    </array>
+
+    <key>UserName</key>
+    <string>__RUN_USER__</string>
+
+    <key>WorkingDirectory</key>
+    <string>__MLX_VLM_VENV__</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>__MLX_VLM_VENV__/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>HF_HOME</key>
+        <string>__HF_HOME__</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>__LOG_DIR__/mlx-vlm.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>__LOG_DIR__/mlx-vlm.error.log</string>
+</dict>
+</plist>

@@ -399,7 +399,16 @@ class Settings(BaseSettings):
     # Long side of the stored detection-time key frame (replaces 320x180 thumbs).
     VLM_FRAME_MAX_SIDE: int = Field(default=1280, ge=320, le=2048)
     # Structured-output mode for the OpenAI-compatible local server.
+    # json_schema falls back to json_object if the server rejects it.
     LOCAL_VLM_RESPONSE_FORMAT: Literal["json_object", "json_schema"] = "json_object"
+    # Which local server LOCAL_VLM_BASE_URL points at (#691 Phase 3 PR5).
+    # "ollama" (default) keeps existing deployments unchanged. "mlx" is
+    # mlx_vlm.server (e.g. http://127.0.0.1:8081/v1 with
+    # mlx-community/Qwen3-VL-4B-Instruct-4bit). Both use the same
+    # /v1/chat/completions request; only the readiness probe differs
+    # (Ollama /api/tags, mlx-vlm /v1/models). Run only one local VLM server
+    # at a time on a 16 GB machine.
+    LOCAL_VLM_BACKEND: Literal["ollama", "mlx"] = "ollama"
     # Hard cap on images per local VLM request; an effective vlm_frames above
     # this is clamped down to it.
     LOCAL_VLM_MAX_FRAMES: int = Field(default=8, ge=1, le=8)

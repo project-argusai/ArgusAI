@@ -14,6 +14,7 @@
 import { createContext, useContext, useState, useCallback, useEffect, ReactNode } from 'react';
 import { useRouter } from 'next/navigation';
 import { apiClient, ApiError, clearAuthToken, clearLegacyBrowserTokens } from '@/lib/api-client';
+import { clearServiceWorkerCaches } from '@/lib/sw-cache';
 import type { UserRole } from '@/types/auth';
 import { toast } from 'sonner';
 
@@ -133,11 +134,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       await apiClient.auth.logout();
       clearAuthToken();
+      await clearServiceWorkerCaches();
       setUser(null);
     } catch (error) {
       console.error('Logout failed:', error);
-      // Still clear user/token on client side even if backend fails
+      // Still clear user/token and local SW caches on client side even if backend fails
       clearAuthToken();
+      await clearServiceWorkerCaches();
       setUser(null);
       throw error;
     } finally {

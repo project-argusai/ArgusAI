@@ -332,7 +332,10 @@ export default function EventsPage() {
 
   // Scroll to top handler
   const scrollToTop = () => {
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    window.scrollTo({ top: 0, behavior: prefersReducedMotion ? 'auto' : 'smooth' });
   };
 
   // Flatten all pages into single array and deduplicate by id
@@ -465,7 +468,7 @@ export default function EventsPage() {
           </aside>
 
           {/* Main Content - Timeline */}
-          <main className="flex-1 min-w-0">
+          <section aria-label="Events timeline" className="flex-1 min-w-0">
 
         {/* Loading State */}
         {isLoading && (
@@ -526,8 +529,15 @@ export default function EventsPage() {
               </div>
             )}
 
-            {timelineEvents.map((event) => (
-              <div key={event.id} className="flex items-start gap-3">
+            {timelineEvents.map((event, index) => (
+              <div
+                key={event.id}
+                className={
+                  index >= 4
+                    ? 'event-card-deferred flex items-start gap-3'
+                    : 'flex items-start gap-3'
+                }
+              >
                 {/* FF-010: Selection checkbox */}
                 {selectionMode && (
                   <div className="pt-4 pl-1">
@@ -544,6 +554,7 @@ export default function EventsPage() {
                       event={event}
                       onClick={() => !selectionMode && setSelectedEvent(event)}
                       onCorrelatedEventClick={handleCorrelatedEventClick}
+                      priority={index < 2}
                     />
                   ) : (
                     <EventCard
@@ -551,6 +562,7 @@ export default function EventsPage() {
                       onClick={() => !selectionMode && setSelectedEvent(event)}
                       onCorrelatedEventClick={handleCorrelatedEventClick}
                       onReanalyze={handleReanalyze}
+                      priority={index < 2}
                     />
                   )}
                 </div>
@@ -574,7 +586,7 @@ export default function EventsPage() {
           </div>
         )}
 
-          </main>
+          </section>
         </div>
 
         {/* Scroll to Top Button */}

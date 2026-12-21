@@ -110,8 +110,17 @@ export const CameraPreviewCard = memo(function CameraPreviewCard({
 
   return (
     <Card
-      className="overflow-hidden cursor-pointer transition-all hover:shadow-lg hover:border-blue-300"
+      className="overflow-hidden cursor-pointer transition-all hover:shadow-lg hover:border-blue-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+      role="button"
+      tabIndex={0}
+      aria-label={`Open live preview for ${camera.name}`}
       onClick={onClick}
+      onKeyDown={(e) => {
+        if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+          e.preventDefault();
+          onClick();
+        }
+      }}
     >
       {/* Header with camera name and status */}
       <CardHeader className="flex flex-row items-center justify-between p-4 pb-2">

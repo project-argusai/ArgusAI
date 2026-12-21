@@ -36,6 +36,8 @@ interface EventCardProps {
   isHighlighted?: boolean;
   /** Story P3-6.4: Callback when event is re-analyzed */
   onReanalyze?: (updatedEvent: IEvent) => void;
+  /** Elevate thumbnail fetch priority for above-the-fold LCP candidates */
+  priority?: boolean;
 }
 
 const OBJECT_ICONS: Record<string, string> = {
@@ -52,6 +54,7 @@ export const EventCard = memo(function EventCard({
   onCorrelatedEventClick,
   isHighlighted = false,
   onReanalyze,
+  priority = false,
 }: EventCardProps) {
   const [isExpanded, setIsExpanded] = useState(false);
   // #720: per-camera description stays reachable under a combined one
@@ -96,13 +99,22 @@ export const EventCard = memo(function EventCard({
   return (
     <Card
       className={cn(
-        "overflow-hidden cursor-pointer transition-all hover:shadow-md hover:border-blue-300",
+        "overflow-hidden cursor-pointer transition-all hover:shadow-md hover:border-blue-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
         // Story P2-4.4: Visual grouping for correlated events (AC4)
         hasCorrelations && "border-l-4 border-l-blue-400",
         // Story P2-4.4: Highlight animation when scrolled to from correlation link (AC3)
         isHighlighted && "ring-2 ring-blue-500 ring-offset-2 animate-pulse"
       )}
+      role="button"
+      tabIndex={0}
+      aria-label={`View details for ${event.camera_name || 'camera'} event`}
       onClick={onClick}
+      onKeyDown={(e) => {
+        if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+          e.preventDefault();
+          onClick();
+        }
+      }}
       data-event-id={event.id}
     >
       <div className="flex flex-col sm:flex-row">
@@ -123,6 +135,11 @@ export const EventCard = memo(function EventCard({
                 key={thumbnailSrc}
                 src={thumbnailSrc}
                 alt="Event thumbnail"
+                width={320}
+                height={192}
+                loading={priority ? undefined : 'lazy'}
+                fetchPriority={priority ? 'high' : undefined}
+                decoding="async"
                 className="w-full h-full object-cover transition-transform group-hover:scale-[1.02]"
                 onError={() => setImageError(true)}
               />

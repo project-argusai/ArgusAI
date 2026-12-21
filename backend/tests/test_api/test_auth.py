@@ -261,6 +261,13 @@ class TestAuthLogout:
         assert response.status_code == 200
         assert response.json()["message"] == "Logged out successfully"
 
+    def test_logout_sets_clear_site_data_cache_header(self):
+        """Logout sends Clear-Site-Data: \"cache\" so cached responses/thumbnails do not persist"""
+        response = client.post("/api/v1/auth/logout")
+
+        assert response.status_code == 200
+        assert response.headers.get("clear-site-data") == '"cache"'
+
 
 class TestAuthMe:
     """Test GET /api/v1/auth/me endpoint"""

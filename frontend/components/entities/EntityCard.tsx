@@ -165,6 +165,10 @@ export const EntityCard = memo(function EntityCard({
           <img
             src={fullThumbnailUrl}
             alt={`${displayName} thumbnail`}
+            width={320}
+            height={192}
+            loading="lazy"
+            decoding="async"
             className="w-full h-full object-cover"
             onError={(e) => {
               // Hide broken image

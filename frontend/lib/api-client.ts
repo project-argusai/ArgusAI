@@ -220,9 +220,12 @@ export class ApiError extends Error {
 let isRefreshing = false;
 let refreshPromise: Promise<boolean> | null = null;
 
+type FetchPriority = 'high' | 'low' | 'auto';
+type ApiRequestInit = RequestInit & { priority?: FetchPriority };
+
 async function apiFetch<T>(
   endpoint: string,
-  options?: RequestInit,
+  options?: ApiRequestInit,
   _retryAttempt = 0
 ): Promise<T> {
   const url = `${API_BASE_URL}${API_V1_PREFIX}${endpoint}`;
@@ -238,7 +241,7 @@ async function apiFetch<T>(
       ...options,
       credentials: 'include',
       headers,
-    });
+    } as RequestInit);
 
     // Parse response body
     const data = await response.json().catch(() => null);
@@ -419,7 +422,7 @@ export const apiClient = {
      * Get camera preview with base64 thumbnail
      */
     preview: async (id: number | string): Promise<{ thumbnail_base64?: string; thumbnail_path?: string }> => {
-      return apiFetch(`/cameras/${id}/preview`);
+      return apiFetch(`/cameras/${id}/preview`, { priority: 'low' });
     },
 
     /**
@@ -453,7 +456,7 @@ export const apiClient = {
       const params = new URLSearchParams();
       if (quality) params.set('quality', quality);
       const queryString = params.toString();
-      return apiFetch(`/cameras/${encodeURIComponent(cameraId)}/stream/snapshot${queryString ? `?${queryString}` : ''}`);
+      return apiFetch(`/cameras/${encodeURIComponent(cameraId)}/stream/snapshot${queryString ? `?${queryString}` : ''}`, { priority: 'low' });
     },
 
     /**
@@ -1191,7 +1194,7 @@ export const apiClient = {
      * Get system health status
      */
     health: async (): Promise<SystemHealth> => {
-      return apiFetch('/system/health');
+      return apiFetch('/system/health', { priority: 'low' });
     },
 
     /**
@@ -1207,7 +1210,7 @@ export const apiClient = {
       if (params?.start_time) searchParams.set('start_time', params.start_time);
       if (params?.end_time) searchParams.set('end_time', params.end_time);
       const queryString = searchParams.toString();
-      return apiFetch(`/logs${queryString ? `?${queryString}` : ''}`);
+      return apiFetch(`/logs${queryString ? `?${queryString}` : ''}`, { priority: 'low' });
     },
 
     /**

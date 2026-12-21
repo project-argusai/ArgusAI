@@ -586,6 +586,9 @@ async def logout(
         path="/api/v1/auth",
     )
 
+    # Clear HTTP and Service Worker caches so signed-in responses/thumbnails do not persist
+    response.headers["Clear-Site-Data"] = '"cache"'
+
     logger.info(
         "Logout successful",
         extra={"event_type": "logout"}

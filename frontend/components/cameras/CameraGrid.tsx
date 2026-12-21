@@ -22,12 +22,23 @@ export function CameraGrid() {
   // Fetch all cameras using TanStack Query with shared cache (Story P6-1.4)
   const { data: cameras, isLoading, error, refetch } = useCamerasQuery();
 
-  // Set up polling for live preview updates (refetch every 10 seconds)
+  // Set up polling for live preview updates (refetch every 10 seconds, paused when tab is hidden)
   useEffect(() => {
     const interval = setInterval(() => {
-      refetch();
+      if (!document.hidden) {
+        refetch();
+      }
     }, 10000);
-    return () => clearInterval(interval);
+    const handleVisibilityChange = () => {
+      if (!document.hidden) {
+        refetch();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
   }, [refetch]);
 
   // Filter to only enabled cameras (memoized to prevent useEffect re-runs)

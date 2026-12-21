@@ -108,6 +108,7 @@ export const LiveStreamPlayer = memo(function LiveStreamPlayer({
   const connectionTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const snapshotIntervalRef = useRef<NodeJS.Timeout | null>(null);
   const blobUrlRef = useRef<string | null>(null);
+  const snapshotVisibilityCleanupRef = useRef<(() => void) | null>(null);
 
   /**
    * Clean up blob URL to prevent memory leaks
@@ -140,6 +141,10 @@ export const LiveStreamPlayer = memo(function LiveStreamPlayer({
     if (snapshotIntervalRef.current) {
       clearInterval(snapshotIntervalRef.current);
       snapshotIntervalRef.current = null;
+    }
+    if (snapshotVisibilityCleanupRef.current) {
+      snapshotVisibilityCleanupRef.current();
+      snapshotVisibilityCleanupRef.current = null;
     }
   }, []);
 
@@ -192,8 +197,22 @@ export const LiveStreamPlayer = memo(function LiveStreamPlayer({
       return;
     }
 
-    // Start interval for periodic refresh
-    snapshotIntervalRef.current = setInterval(fetchSnapshot, SNAPSHOT_REFRESH_INTERVAL_MS);
+    // Start interval for periodic refresh (paused while tab is hidden)
+    snapshotIntervalRef.current = setInterval(() => {
+      if (!document.hidden) {
+        void fetchSnapshot();
+      }
+    }, SNAPSHOT_REFRESH_INTERVAL_MS);
+
+    const handleVisibilityChange = () => {
+      if (!document.hidden) {
+        void fetchSnapshot();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    snapshotVisibilityCleanupRef.current = () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
   }, [cameraId, quality, cleanupWebSocket, cleanupSnapshotInterval]);
 
   /**

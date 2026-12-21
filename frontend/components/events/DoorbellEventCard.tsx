@@ -24,6 +24,8 @@ interface DoorbellEventCardProps {
   onClick: () => void;
   /** Opens another camera in this incident. */
   onCorrelatedEventClick?: (eventId: string) => void;
+  /** Elevate thumbnail fetch priority for above-the-fold LCP candidates */
+  priority?: boolean;
 }
 
 const OBJECT_ICONS: Record<string, string> = {
@@ -50,6 +52,7 @@ export const DoorbellEventCard = memo(function DoorbellEventCard({
   event,
   onClick,
   onCorrelatedEventClick,
+  priority = false,
 }: DoorbellEventCardProps) {
   const [isExpanded, setIsExpanded] = useState(false);
   const [imageError, setImageError] = useState(false);
@@ -78,8 +81,17 @@ export const DoorbellEventCard = memo(function DoorbellEventCard({
 
   return (
     <Card
-      className="overflow-hidden cursor-pointer transition-all hover:shadow-md hover:border-cyan-400 border-l-4 border-l-cyan-500"
+      className="overflow-hidden cursor-pointer transition-all hover:shadow-md hover:border-cyan-400 border-l-4 border-l-cyan-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+      role="button"
+      tabIndex={0}
+      aria-label={`View doorbell event details for ${event.camera_name || 'camera'}`}
       onClick={onClick}
+      onKeyDown={(e) => {
+        if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+          e.preventDefault();
+          onClick();
+        }
+      }}
     >
       <div className="flex flex-col sm:flex-row">
         {/* Thumbnail */}
@@ -90,6 +102,11 @@ export const DoorbellEventCard = memo(function DoorbellEventCard({
               key={thumbnailSrc}
               src={thumbnailSrc}
               alt="Doorbell event thumbnail"
+              width={320}
+              height={192}
+              loading={priority ? undefined : 'lazy'}
+              fetchPriority={priority ? 'high' : undefined}
+              decoding="async"
               className="w-full h-full object-cover"
               onError={() => setImageError(true)}
             />

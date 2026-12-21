@@ -107,6 +107,10 @@ export function RecentActivity() {
                     <img
                       src={src}
                       alt="Event thumbnail"
+                      width={64}
+                      height={48}
+                      loading="lazy"
+                      decoding="async"
                       className="w-16 h-12 object-cover rounded flex-shrink-0"
                     />
                   ) : (

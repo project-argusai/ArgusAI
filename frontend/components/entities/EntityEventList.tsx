@@ -233,6 +233,10 @@ export function EntityEventList({ entityId, onEventClick }: EntityEventListProps
               <img
                 src={eventThumbnail}
                 alt="Event thumbnail"
+                width={80}
+                height={56}
+                loading="lazy"
+                decoding="async"
                 className="w-full h-full object-cover"
               />
             ) : (

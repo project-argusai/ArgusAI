@@ -76,7 +76,7 @@ export function VideoPlayerModal({
   };
 
   const handleDownload = () => {
-    window.open(downloadUrl, '_blank');
+    window.open(downloadUrl, '_blank', 'noopener,noreferrer');
   };
 
   const handleVideoLoad = () => {

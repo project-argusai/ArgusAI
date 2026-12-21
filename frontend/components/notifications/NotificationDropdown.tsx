@@ -179,6 +179,11 @@ function NotificationItem({ notification, onClick, onDelete }: NotificationItemP
           <img
             src={thumbnailUrl}
             alt="Notification event thumbnail"
+            width={64}
+            height={64}
+            loading="lazy"
+            fetchPriority="low"
+            decoding="async"
             className={cn(
               'h-16 w-16 rounded object-cover bg-muted',
               isDoorbellRing && 'ring-2 ring-cyan-400'

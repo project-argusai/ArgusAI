@@ -24,6 +24,7 @@ import { Label } from '@/components/ui/label';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { useAuth } from '@/contexts/AuthContext';
+import { getSafeReturnUrl } from '@/lib/safe-redirect';
 
 // Validation schema
 const loginSchema = z.object({
@@ -46,7 +47,7 @@ export default function LoginPage() {
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   // Get return URL from query params
-  const returnUrl = searchParams.get('returnUrl') || '/';
+  const returnUrl = getSafeReturnUrl(searchParams.get('returnUrl'));
 
   // Redirect if already authenticated (but not if password change required)
   useEffect(() => {
@@ -155,11 +156,18 @@ export default function LoginPage() {
                 type="text"
                 placeholder="Enter your username"
                 autoComplete="username"
+                spellCheck={false}
+                autoCapitalize="none"
+                required
+                aria-invalid={errors.username ? 'true' : 'false'}
+                aria-describedby={errors.username ? 'username-error' : undefined}
                 disabled={isSubmitting}
                 {...register('username')}
               />
               {errors.username && (
-                <p className="text-sm text-red-500">{errors.username.message}</p>
+                <p id="username-error" role="alert" className="text-sm text-red-500">
+                  {errors.username.message}
+                </p>
               )}
             </div>
 
@@ -171,24 +179,30 @@ export default function LoginPage() {
                   type={showPassword ? 'text' : 'password'}
                   placeholder="Enter your password"
                   autoComplete="current-password"
+                  required
+                  aria-invalid={errors.password ? 'true' : 'false'}
+                  aria-describedby={errors.password ? 'password-error' : undefined}
                   disabled={isSubmitting}
                   {...register('password')}
                 />
                 <button
                   type="button"
-                  className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300"
+                  className="absolute right-3 top-1/2 -translate-y-1/2 rounded-sm text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   onClick={() => setShowPassword(!showPassword)}
-                  tabIndex={-1}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  aria-pressed={showPassword}
                 >
                   {showPassword ? (
-                    <EyeOff className="h-4 w-4" />
+                    <EyeOff className="h-4 w-4" aria-hidden="true" />
                   ) : (
-                    <Eye className="h-4 w-4" />
+                    <Eye className="h-4 w-4" aria-hidden="true" />
                   )}
                 </button>
               </div>
               {errors.password && (
-                <p className="text-sm text-red-500">{errors.password.message}</p>
+                <p id="password-error" role="alert" className="text-sm text-red-500">
+                  {errors.password.message}
+                </p>
               )}
             </div>
 

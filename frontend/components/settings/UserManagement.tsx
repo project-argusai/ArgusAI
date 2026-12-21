@@ -327,6 +327,9 @@ export function UserManagement({ currentUserId }: UserManagementProps) {
                     <Input
                       id="username"
                       placeholder="Enter username"
+                      autoComplete="username"
+                      spellCheck={false}
+                      autoCapitalize="none"
                       value={newUsername}
                       onChange={(e) => setNewUsername(e.target.value)}
                     />

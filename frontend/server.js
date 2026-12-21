@@ -83,6 +83,10 @@ const handle = app.getRequestHandler();
 // Create HTTPS server
 const server = createServer(httpsOptions, async (req, res) => {
   try {
+    // Enforce HTTPS transport security on custom SSL server (Next.js headers() applies CSP/COOP/Permissions-Policy)
+    if (process.env.ENABLE_HSTS !== 'false') {
+      res.setHeader('Strict-Transport-Security', 'max-age=300; includeSubDomains');
+    }
     const parsedUrl = parse(req.url, true);
     await handle(req, res, parsedUrl);
   } catch (err) {

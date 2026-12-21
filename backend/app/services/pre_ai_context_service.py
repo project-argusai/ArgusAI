@@ -13,9 +13,10 @@ import asyncio
 import base64
 import logging
 import os
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
 from sqlalchemy.orm import Session
@@ -36,6 +37,9 @@ logger = logging.getLogger(__name__)
 # full-resolution snapshot; on the M4 this is tens of milliseconds once CLIP
 # is warm. On timeout the event is described without object identity.
 OBJECT_ANALYSIS_TIMEOUT_S = float(env_or_setting("ARGUS_OBJECT_ANALYSIS_TIMEOUT_S") or 2.5)
+# Maximum additional detection-time ring frames scanned for faces when the
+# key frame yields no named person match (bounded by OBJECT_ANALYSIS_TIMEOUT_S).
+MAX_EXTRA_FACE_FRAMES = 4
 
 
 DEFAULT_BASE_PROMPT = (
@@ -137,6 +141,7 @@ class PreAIContextService:
         clip_scene_entity: Optional[EntityMatchResult] = None,
         event_id: Optional[str] = None,
         context_service=None,
+        extra_frames: Optional[Sequence[bytes]] = None,
     ) -> PreAIContextBundle:
         """
         Build a context-enhanced prompt for the upcoming vision call.
@@ -168,21 +173,35 @@ class PreAIContextService:
             want_faces = looks_like_person and _privacy_flag_enabled(db, FACE_RECOGNITION_ENABLED)
             want_vehicles = looks_like_vehicle and _privacy_flag_enabled(db, VEHICLE_RECOGNITION_ENABLED)
 
-            if (want_faces or want_vehicles) and thumbnail_base64:
+            analysis_started = time.monotonic()
+            key_frame_bytes = self._decode_base64_image(thumbnail_base64) if thumbnail_base64 else None
+            if (want_faces or want_vehicles) and key_frame_bytes:
                 object_analysis = await self._safe_object_analysis(
                     thumbnail_base64,
                     faces=want_faces,
                     vehicles=want_vehicles,
                     plates=want_vehicles and self._plates_enabled(),
+                    image_bytes=key_frame_bytes,
                 )
                 self._mark_parked(db, camera_id, object_analysis, event_id)
                 self._resolve_plates(db, object_analysis)
 
-            # Face match (named persons only): SFace face vs per-person face galleries.
+            # Face match (named persons only): active face recognizer vs per-person face galleries.
             if want_faces:
                 face_match = await self._safe_named_face_match(
                     db, thumbnail_base64, analysis=object_analysis
                 )
+                if not _is_named(face_match) and extra_frames:
+                    remaining_s = OBJECT_ANALYSIS_TIMEOUT_S - (time.monotonic() - analysis_started)
+                    object_analysis, extra_match = await self._scan_extra_frames_for_faces(
+                        db,
+                        extra_frames,
+                        key_frame_bytes=key_frame_bytes,
+                        base_analysis=object_analysis,
+                        remaining_budget_s=remaining_s,
+                    )
+                    if _is_named(extra_match):
+                        face_match = extra_match
                 if _is_named(face_match):
                     named_identities.append(face_match)
 
@@ -287,6 +306,19 @@ class PreAIContextService:
             logger.debug(f"Pre-AI CLIP entity match failed: {e}")
             return None
 
+    @staticmethod
+    def _decode_base64_image(thumbnail_base64: Optional[str]) -> Optional[bytes]:
+        if not thumbnail_base64:
+            return None
+        try:
+            raw = thumbnail_base64
+            if raw.startswith("data:"):
+                raw = raw.split(",", 1)[1]
+            decoded = base64.b64decode(raw)
+            return decoded if decoded else None
+        except Exception:
+            return None
+
     async def _safe_object_analysis(
         self,
         thumbnail_base64: str,
@@ -294,15 +326,14 @@ class PreAIContextService:
         faces: bool,
         vehicles: bool,
         plates: bool = False,
+        image_bytes: Optional[bytes] = None,
     ):
         """Faces and vehicles as crops from the snapshot. Bounded; None on failure."""
         try:
             from app.services.object_identity_service import analyze_image_bytes
 
-            raw = thumbnail_base64
-            if raw.startswith("data:"):
-                raw = raw.split(",", 1)[1]
-            image_bytes = base64.b64decode(raw)
+            if image_bytes is None:
+                image_bytes = self._decode_base64_image(thumbnail_base64)
             if not image_bytes:
                 return None
             return await asyncio.wait_for(
@@ -405,6 +436,118 @@ class PreAIContextService:
         except Exception as e:
             logger.debug(f"Pre-AI vehicle gallery hint failed open: {e}")
             return None
+
+    async def _scan_extra_frames_for_faces(
+        self,
+        db: Session,
+        extra_frames: Sequence[bytes],
+        *,
+        key_frame_bytes: Optional[bytes],
+        base_analysis: Any,
+        remaining_budget_s: float,
+    ) -> Tuple[Any, Optional[EntityMatchResult]]:
+        """Scan additional detection-time ring frames for a face match or observation.
+
+        Called only when the key frame did not produce a named person match.
+        Deduplicates against the key frame, caps at MAX_EXTRA_FACE_FRAMES, and
+        shares the remaining OBJECT_ANALYSIS_TIMEOUT_S wall-clock budget.
+        Short-circuits on the first confident gallery match. If no frame matches
+        the gallery and the key frame had no faces, keeps the best detected face
+        observations so they can be saved for enrollment. Never raises.
+        """
+        from app.services.object_identity_service import ObjectAnalysis, analyze_image_bytes
+
+        seen = {key_frame_bytes} if key_frame_bytes else set()
+        candidates: List[bytes] = []
+        for frame in extra_frames:
+            if not isinstance(frame, (bytes, bytearray)) or not frame:
+                continue
+            raw = bytes(frame)
+            if raw in seen:
+                continue
+            seen.add(raw)
+            candidates.append(raw)
+            if len(candidates) >= MAX_EXTRA_FACE_FRAMES:
+                break
+
+        if not candidates or remaining_budget_s <= 0.05:
+            return base_analysis, None
+
+        deadline = time.monotonic() + remaining_budget_s
+        best_unmatched_faces = None
+        best_unmatched_rank = (-1.0, -1)
+
+        for idx, frame_bytes in enumerate(candidates):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.05:
+                logger.debug(
+                    "Extra-frame face scan budget exhausted",
+                    extra={"event_type": "extra_frame_face_budget_exhausted", "scanned": idx},
+                )
+                break
+            try:
+                frame_analysis = await asyncio.wait_for(
+                    analyze_image_bytes(frame_bytes, faces=True, vehicles=False, plates=False),
+                    remaining,
+                )
+            except asyncio.TimeoutError:
+                logger.debug(
+                    "Extra-frame face analysis timed out",
+                    extra={"event_type": "extra_frame_face_timeout", "frame_index": idx},
+                )
+                break
+            except Exception as exc:  # noqa: BLE001 - best-effort fail-open
+                logger.debug(
+                    f"Extra-frame face analysis failed open: {exc}",
+                    extra={"event_type": "extra_frame_face_fail_open", "frame_index": idx},
+                )
+                continue
+
+            faces = getattr(frame_analysis, "faces", None) or []
+            if not faces:
+                continue
+
+            match = await self._safe_named_face_match(db, None, analysis=frame_analysis)
+            if _is_named(match):
+                if base_analysis is None:
+                    base_analysis = ObjectAnalysis(faces_checked=True)
+                base_analysis.faces_checked = True
+                base_analysis.faces = list(faces)
+                logger.info(
+                    "Face matched a saved person on extra ring frame",
+                    extra={
+                        "event_type": "pre_ai_face_matched_extra_frame",
+                        "frame_index": idx,
+                        "faces_found": len(faces),
+                    },
+                )
+                return base_analysis, match
+
+            max_score = max(float(getattr(f, "score", 0.0) or 0.0) for f in faces)
+            max_area = max(
+                int((getattr(f, "bbox", None) or {}).get("width", 0))
+                * int((getattr(f, "bbox", None) or {}).get("height", 0))
+                for f in faces
+            )
+            rank = (max_score, max_area)
+            if rank > best_unmatched_rank:
+                best_unmatched_rank = rank
+                best_unmatched_faces = list(faces)
+
+        if best_unmatched_faces and (base_analysis is None or not getattr(base_analysis, "faces", None)):
+            if base_analysis is None:
+                base_analysis = ObjectAnalysis(faces_checked=True)
+            base_analysis.faces_checked = True
+            base_analysis.faces = best_unmatched_faces
+            logger.debug(
+                "Captured face observation from extra ring frame",
+                extra={
+                    "event_type": "pre_ai_face_observed_extra_frame",
+                    "faces_found": len(best_unmatched_faces),
+                },
+            )
+
+        return base_analysis, None
 
     async def _safe_named_face_match(
         self,

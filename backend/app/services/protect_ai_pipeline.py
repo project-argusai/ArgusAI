@@ -132,6 +132,9 @@ class ProtectAIPipeline:
             with get_db_session() as db:
                 await ai_service.load_api_keys_from_db(db)
                 try:
+                    extra_ring_frames = [
+                        f for f in (getattr(snapshot_result, "ring_frames", None) or []) if f
+                    ]
                     context_bundle = await get_pre_ai_context_service().gather(
                         db=db,
                         camera_id=camera.id,
@@ -141,6 +144,7 @@ class ProtectAIPipeline:
                         thumbnail_base64=snapshot_result.image_base64,
                         event_type=event_type,
                         is_doorbell_ring=is_doorbell_ring,
+                        extra_frames=extra_ring_frames if len(extra_ring_frames) > 1 else None,
                     )
                     self._last_context_bundle = context_bundle
                     custom_prompt = context_bundle.custom_prompt

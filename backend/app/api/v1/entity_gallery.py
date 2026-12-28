@@ -9,10 +9,11 @@ need a choice (several crops on one event), clean-up, and re-enrollment.
 All routes sit under ``/api/v1/context`` and need an authenticated user.
 Changes need operator or admin; resetting a whole gallery needs admin.
 """
+import asyncio
 import logging
 from typing import Annotated, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query
+from fastapi import APIRouter, Depends, File, HTTPException, Path, Query, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -152,6 +153,87 @@ async def enroll_entity_reference(
         items=[GalleryItem(**gallery_item_to_dict(i)) for i in result.items],
         candidates=[ObservationItem(**c) for c in result.candidates],
         plate_status=result.plate,
+    )
+
+
+async def _read_bounded(file: UploadFile, limit: int) -> bytes:
+    """Read an upload in chunks and stop as soon as it exceeds ``limit``."""
+    from app.services.face_upload import FaceUploadError
+
+    if file.size is not None and file.size > limit:
+        raise FaceUploadError("The photo is larger than 10 MB. Choose a smaller photo.", 413)
+    chunks: list[bytes] = []
+    total = 0
+    while chunk := await file.read(1024 * 1024):
+        total += len(chunk)
+        if total > limit:
+            raise FaceUploadError("The photo is larger than 10 MB. Choose a smaller photo.", 413)
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+_UPLOAD_STATUS_CODES = {
+    "unsupported": 400,
+    "disabled": 409,
+    "no_face": 422,
+    "multiple_faces": 422,
+}
+
+
+@router.post(
+    "/entities/{entity_id}/gallery/upload",
+    response_model=EnrollResponse,
+    dependencies=_REQUIRE_OPERATOR,
+)
+async def upload_entity_face_reference(
+    entity_id: IdParam,
+    file: UploadFile = File(..., description="A JPEG, PNG, or WebP photo (max 10 MB) of one person."),
+    db: Session = Depends(get_db),
+):
+    """Enroll a face from an uploaded photo as a reference for a person.
+
+    Runs the same YuNet detection and configured face recognizer as live
+    events. The photo must contain exactly one clear face. The stored item
+    has no source event; its crop is served by the gallery crop endpoint.
+    """
+    from app.services.face_recognition_service import get_face_recognition_service
+    from app.services.face_upload import MAX_FACE_UPLOAD_BYTES, FaceUploadError, decode_face_upload
+
+    try:
+        entity = _entity_or_404(db, entity_id)
+        if entity.entity_type != "person":
+            raise HTTPException(
+                status_code=400,
+                detail="Face photos can only be uploaded for person entities.",
+            )
+        try:
+            data = await _read_bounded(file, MAX_FACE_UPLOAD_BYTES)
+        finally:
+            await file.close()
+        try:
+            image = await asyncio.to_thread(decode_face_upload, data)
+        except FaceUploadError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+        recognizer = get_face_recognition_service()
+        if not await asyncio.to_thread(recognizer.is_available):
+            raise HTTPException(
+                status_code=503,
+                detail="Face recognition models are not available on this server.",
+            )
+        identities = await asyncio.to_thread(recognizer.identify, image)
+        result = get_entity_gallery_service().enroll_uploaded_face(
+            db, entity, identities, model_version=recognizer.model_version
+        )
+    except FaceUploadError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    if result.status in _UPLOAD_STATUS_CODES:
+        raise HTTPException(status_code=_UPLOAD_STATUS_CODES[result.status], detail=result.message)
+    return EnrollResponse(
+        status=result.status,
+        message=result.message or None,
+        items=[GalleryItem(**gallery_item_to_dict(i)) for i in result.items],
     )
 
 

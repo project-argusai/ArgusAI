@@ -10,6 +10,11 @@
  */
 
 import React, { useLayoutEffect, useState } from 'react';
+
+// The gallery section in the detail modal reads the signed-in role.
+vi.mock('@/contexts/AuthContext', () => ({
+  useAuth: () => ({ isAdmin: true, isOperator: false }),
+}));
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';

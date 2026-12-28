@@ -400,3 +400,54 @@ export function useCreateEntity() {
 export function isApiError(error: unknown): error is ApiError {
   return error instanceof ApiError;
 }
+
+/**
+ * Reference gallery crops for an entity.
+ */
+export function useEntityGallery(entityId: string | null | undefined, enabled = true) {
+  return useQuery({
+    queryKey: ['entities', entityId, 'gallery'],
+    queryFn: () => apiClient.entities.listGallery(entityId as string),
+    enabled: enabled && !!entityId,
+    staleTime: 15000,
+  });
+}
+
+/**
+ * Upload a face photo as a reference for a person.
+ */
+export function useUploadGalleryPhoto(entityId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (file: File) => apiClient.entities.uploadGalleryPhoto(entityId, file),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['entities', entityId, 'gallery'] });
+    },
+  });
+}
+
+/**
+ * Remove one reference crop.
+ */
+export function useDeleteGalleryItem(entityId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (itemId: string) => apiClient.entities.deleteGalleryItem(entityId, itemId),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['entities', entityId, 'gallery'] });
+    },
+  });
+}
+
+/**
+ * Remove every reference crop of an entity (admin only).
+ */
+export function useResetEntityGallery(entityId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => apiClient.entities.resetGallery(entityId),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['entities', entityId, 'gallery'] });
+    },
+  });
+}

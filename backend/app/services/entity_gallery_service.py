@@ -54,6 +54,9 @@ logger = logging.getLogger(__name__)
 FACE = "face"
 VEHICLE = "vehicle"
 VEHICLE_CROP_DIM = 512
+# An uploaded photo whose embedding is this close to an existing reference of
+# the same person is treated as the same photo (already enrolled).
+UPLOAD_DUPLICATE_COSINE = 0.995
 
 
 def _env_float(name: str, default: float) -> float:
@@ -1074,6 +1077,95 @@ class EntityGalleryService:
                 extra={"event_type": "entity_plate_enroll_skipped", "error_type": type(exc).__name__},
             )
             return "error"
+
+    # -- direct photo upload -----------------------------------------------
+
+    def enroll_uploaded_face(
+        self,
+        db: Session,
+        entity,
+        identities: Sequence[Any],
+        *,
+        model_version: str,
+    ) -> EnrollResult:
+        """Store one uploaded photo's face as a reference for a person.
+
+        ``identities`` comes from the active recognizer's ``identify`` (the
+        same YuNet + embedding path live events use), so the stored 112x112
+        aligned crop and embedding match camera detections. Exactly one face
+        is required. The item has no source event or observation. Commits.
+        """
+        from app.models.entity_gallery_item import EntityGalleryItem
+        from app.services.object_identity_service import encode_jpeg
+
+        if _kind_for_entity(entity) != FACE:
+            return EnrollResult("unsupported", message="Only person entities have a face gallery")
+        if not _privacy_flag(db, FACE_RECOGNITION_ENABLED):
+            return EnrollResult("disabled", message="Face recognition is turned off")
+        if not identities:
+            return EnrollResult(
+                "no_face",
+                message=(
+                    "No clear face was found in that photo. Use a front-facing, well-lit "
+                    "photo where the face is large in the frame."
+                ),
+            )
+        if len(identities) > 1:
+            return EnrollResult(
+                "multiple_faces",
+                message=(
+                    f"{len(identities)} faces were found in that photo. Use a photo with "
+                    "only one person in frame so the right person is enrolled."
+                ),
+            )
+
+        ident = identities[0]
+        embedding = normalize(ident.embedding)
+        if embedding is None:
+            return EnrollResult("no_face", message="The face in that photo could not be read. Try another photo.")
+
+        # Re-uploading the same photo should not fill the gallery with copies.
+        for existing in self.list_items(db, entity.id):
+            if existing.kind != FACE or existing.model_version != model_version:
+                continue
+            stored = _parse_vec(existing.embedding, int(embedding.shape[0]))
+            if stored is not None and float(stored @ embedding) >= UPLOAD_DUPLICATE_COSINE:
+                return EnrollResult(
+                    "already_enrolled", items=[existing], message="That photo is already in this gallery"
+                )
+
+        crop = encode_jpeg(ident.aligned_crop)
+        if not crop:
+            return EnrollResult("no_face", message="The face crop could not be saved. Try another photo.")
+
+        item_id = str(uuid.uuid4())
+        rel = write_crop(_gallery_rel(entity.id, item_id), crop)
+        if not rel:
+            return EnrollResult("no_face", message="The face crop could not be saved. Try another photo.")
+        item = EntityGalleryItem(
+            id=item_id,
+            entity_id=entity.id,
+            kind=FACE,
+            model_version=model_version,
+            embedding=json.dumps([round(float(x), 6) for x in embedding]),
+            crop_path=rel,
+            bounding_box=json.dumps(_plain_bbox(ident.face.bbox())),
+            source_event_id=None,
+            source_observation_id=None,
+        )
+        db.add(item)
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+            delete_crop(rel)
+            raise
+        self.invalidate()
+        logger.info(
+            "Gallery item enrolled from uploaded photo",
+            extra={"event_type": "entity_gallery_upload_enrolled", "entity_id": entity.id, "kind": FACE},
+        )
+        return EnrollResult("enrolled", items=[item])
 
     def unenroll_event(self, db: Session, entity_id: str, event_id: str) -> int:
         """Drop gallery items that came from this event (a corrected link). Commits."""

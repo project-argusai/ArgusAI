@@ -1,7 +1,8 @@
 """JWT token utilities for authentication"""
 from datetime import datetime, timedelta, timezone
 from typing import Optional
-from jose import jwt, JWTError
+import jwt
+from jwt import PyJWTError
 from app.core.config import settings
 import logging
 
@@ -72,7 +73,7 @@ def decode_access_token(token: str) -> dict:
     except jwt.ExpiredSignatureError:
         logger.debug("Token has expired")
         raise TokenError("Token has expired")
-    except JWTError as e:
+    except PyJWTError as e:
         logger.warning(f"Invalid token: {e}")
         raise TokenError("Invalid token")
 
@@ -99,5 +100,5 @@ def get_token_expiration(token: str) -> Optional[datetime]:
         if exp:
             return datetime.fromtimestamp(exp, tz=timezone.utc)
         return None
-    except JWTError:
+    except PyJWTError:
         return None

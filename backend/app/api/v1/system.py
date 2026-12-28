@@ -7,7 +7,6 @@ Endpoints for system-level configuration and monitoring:
     - Backup and restore (POST /backup, GET /backup/{timestamp}/download, POST /restore)
 """
 from fastapi import APIRouter, HTTPException, status, Depends, File, UploadFile, Form, Header, Request, WebSocket, WebSocketDisconnect, Query
-from jose import JWTError, jwt
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.orm import Session
 from datetime import datetime, timedelta, timezone

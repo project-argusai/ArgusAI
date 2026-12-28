@@ -23,7 +23,8 @@ av>=18.0.0,<19  # PyAV 19 requires Python >=3.12 (CI/prod run 3.11); for secure 
 
 # Security and Encryption
 cryptography==50.0.2
-python-jose[cryptography]==3.5.0
+# Session JWTs use PyJWT (see "APNS Push Notifications" below). python-jose was removed:
+# GHSA-3qf3-8w2g-rqmx / CVE-2026-85394 affects every release through 3.5.0 and has no patched version.
 bcrypt>=5.0.0
 slowapi>=0.1.10
 

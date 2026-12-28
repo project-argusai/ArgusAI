@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 import pytest
-from jose import jwt
+import jwt
 
 import main
 from app.api.v1 import events as events_api

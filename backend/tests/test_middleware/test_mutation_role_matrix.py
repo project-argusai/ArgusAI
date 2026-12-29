@@ -87,6 +87,7 @@ OPERATOR_ROUTES = frozenset({
     ("POST", "/api/v1/context/events/{event_id}/entity"),
     ("DELETE", "/api/v1/context/entities/{entity_id}/events/{event_id}"),
     ("POST", "/api/v1/context/entities/{entity_id}/gallery"),
+    ("POST", "/api/v1/context/entities/{entity_id}/gallery/upload"),
     ("DELETE", "/api/v1/context/entities/{entity_id}/gallery/{item_id}"),
     ("POST", "/api/v1/context/entities/{entity_id}/plates"),
     ("DELETE", "/api/v1/context/entities/{entity_id}/plates/{plate_id}"),

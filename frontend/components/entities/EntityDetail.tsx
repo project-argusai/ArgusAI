@@ -36,6 +36,7 @@ import { useEntity } from '@/hooks/useEntities';
 import { EntityNameEdit } from './EntityNameEdit';
 import { EntityEventList } from './EntityEventList';
 import { EntityAlertRules } from './EntityAlertRules';
+import { EntityGallerySection } from './EntityGallerySection';
 import { entityHasResolvedLabel, getEntityDisplayName } from '@/lib/entity-display-name';
 import { cn } from '@/lib/utils';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
@@ -255,6 +256,12 @@ export function EntityDetail({
                 </Button>
               </div>
             </div>
+
+            {/* Reference gallery: face upload for people, crops for people and vehicles */}
+            <EntityGallerySection
+              entityId={entityDetail.id}
+              entityType={entityDetail.entity_type}
+            />
 
             {/* Tabs for Events and Alert Rules (Story P9-4.2, P10-1.5, P12-1.5) */}
             <div className="flex-1 pt-4 flex flex-col min-h-0">

@@ -10,6 +10,11 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { EntityDetail } from '@/components/entities/EntityDetail';
 import type { IEntity } from '@/types/entity';
 
+// The gallery section reads the signed-in role.
+vi.mock('@/contexts/AuthContext', () => ({
+  useAuth: () => ({ isAdmin: true, isOperator: false }),
+}));
+
 // Mock the API client
 vi.mock('@/lib/api-client', () => ({
   apiClient: {

@@ -324,6 +324,30 @@ async function apiFetch<T>(
 /**
  * Camera API client
  */
+/** One reference crop in an entity's gallery. */
+export interface IEntityGalleryItem {
+  id: string;
+  entity_id: string;
+  kind: string;
+  model_version: string;
+  dominant_color?: string | null;
+  source_event_id?: string | null;
+  source_observation_id?: string | null;
+  has_crop: boolean;
+  created_at?: string | null;
+}
+
+export interface IEntityGalleryResponse {
+  entity_id: string;
+  items: IEntityGalleryItem[];
+}
+
+export interface IEntityGalleryEnrollResponse {
+  status: string;
+  message?: string | null;
+  items: IEntityGalleryItem[];
+}
+
 export const apiClient = {
   cameras: {
     /**
@@ -2525,6 +2549,82 @@ export const apiClient = {
         `/context/entities/${encodeURIComponent(entityId)}/plates/${encodeURIComponent(plateId)}`,
         { method: 'DELETE' }
       );
+    },
+
+    /**
+     * Reference gallery crops enrolled for an entity (newest first).
+     */
+    listGallery: async (entityId: string): Promise<IEntityGalleryResponse> => {
+      return apiFetch(`/context/entities/${encodeURIComponent(entityId)}/gallery`);
+    },
+
+    /**
+     * Upload a face photo (JPEG/PNG/WebP, max 10 MB) as a reference for a person.
+     * The server rejects photos with no clear face or more than one face.
+     */
+    uploadGalleryPhoto: async (
+      entityId: string,
+      file: File
+    ): Promise<IEntityGalleryEnrollResponse> => {
+      const formData = new FormData();
+      formData.append('file', file);
+      // No Content-Type header: the browser sets multipart with the boundary.
+      // Cookie session; refresh once on 401 like apiFetch.
+      const url = `${API_BASE_URL}${API_V1_PREFIX}/context/entities/${encodeURIComponent(entityId)}/gallery/upload`;
+      const send = () =>
+        fetch(url, {
+          method: 'POST',
+          headers: getAuthHeaders(),
+          body: formData,
+          credentials: 'include',
+        });
+      let response = await send();
+      if (response.status === 401) {
+        const refreshed = await fetch(`${API_BASE_URL}${API_V1_PREFIX}/auth/refresh`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+        });
+        if (refreshed.ok) {
+          response = await send();
+        }
+      }
+      const data = await response.json().catch(() => null);
+      if (!response.ok) {
+        const described = describeHttpError(response.status, response.statusText, data);
+        throw new ApiError(described.message, response.status, data, described.errorCode);
+      }
+      return data as IEntityGalleryEnrollResponse;
+    },
+
+    /**
+     * Remove one reference crop from an entity's gallery.
+     */
+    deleteGalleryItem: async (
+      entityId: string,
+      itemId: string
+    ): Promise<{ deleted_count: number }> => {
+      return apiFetch(
+        `/context/entities/${encodeURIComponent(entityId)}/gallery/${encodeURIComponent(itemId)}`,
+        { method: 'DELETE' }
+      );
+    },
+
+    /**
+     * Remove every reference crop of an entity (admin only).
+     */
+    resetGallery: async (entityId: string): Promise<{ deleted_count: number }> => {
+      return apiFetch(`/context/entities/${encodeURIComponent(entityId)}/gallery`, {
+        method: 'DELETE',
+      });
+    },
+
+    /**
+     * Same-origin URL of a gallery crop. Served with the session cookie, so it
+     * works directly in an <img> tag.
+     */
+    galleryCropUrl: (entityId: string, itemId: string): string => {
+      return `${API_BASE_URL}${API_V1_PREFIX}/context/entities/${encodeURIComponent(entityId)}/gallery/${encodeURIComponent(itemId)}/crop`;
     },
 
     /**

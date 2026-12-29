@@ -32,11 +32,13 @@ import {
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
-import { useEntity } from '@/hooks/useEntities';
+import { useEntity, useEntityEvents, useEntityGallery, ENTITY_EVENTS_PAGE_SIZE } from '@/hooks/useEntities';
 import { EntityNameEdit } from './EntityNameEdit';
 import { EntityEventList } from './EntityEventList';
 import { EntityAlertRules } from './EntityAlertRules';
 import { EntityGallerySection } from './EntityGallerySection';
+import { EntityThumbnail } from './EntityThumbnail';
+import { apiClient } from '@/lib/api-client';
 import { entityHasResolvedLabel, getEntityDisplayName } from '@/lib/entity-display-name';
 import { cn } from '@/lib/utils';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
@@ -77,8 +79,6 @@ export function EntityDetail({
   onClose,
   onDelete,
 }: EntityDetailProps) {
-  const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? '';
-
   // P15-1.3: State for nested event detail modal
   const [selectedEvent, setSelectedEvent] = useState<IEvent | null>(null);
   const [isEventDetailOpen, setIsEventDetailOpen] = useState(false);
@@ -91,6 +91,18 @@ export function EntityDetail({
 
   // Fetch full entity detail with recent events
   const { data: entityDetail, isLoading } = useEntity(entity?.id ?? null, 20);
+
+  // Shared with EntityEventList's first page. The total counts only linked
+  // events still on file; occurrence_count is the lifetime sighting count.
+  const { data: entityEvents, isError: isEntityEventsError } = useEntityEvents(
+    open && entityDetail ? entityDetail.id : null,
+    1,
+    ENTITY_EVENTS_PAGE_SIZE
+  );
+  const linkedEventCount =
+    !isEntityEventsError && typeof entityEvents?.total === 'number'
+      ? entityEvents.total
+      : null;
 
   // P15-1.3: Handle event click from EntityEventList
   const handleEventClick = useCallback((eventId: string, event?: IEvent) => {
@@ -120,13 +132,31 @@ export function EntityDetail({
     });
   }, []);
 
-  // Get thumbnail from most recent event
-  const mostRecentEvent = entityDetail?.recent_events?.[0];
-  const thumbnailUrl = mostRecentEvent?.thumbnail_url
-    ? mostRecentEvent.thumbnail_url.startsWith('http')
-      ? mostRecentEvent.thumbnail_url
-      : `${apiUrl}${mostRecentEvent.thumbnail_url}`
-    : null;
+  // Shares the gallery query already used by EntityGallerySection.
+  const gallerySupported =
+    entityDetail?.entity_type === 'person' || entityDetail?.entity_type === 'vehicle';
+  const { data: galleryData } = useEntityGallery(entityDetail?.id ?? null, open && gallerySupported);
+
+  const preferredKind = entityDetail?.entity_type === 'person' ? 'face' : 'vehicle';
+  const galleryUrls = (galleryData?.items ?? [])
+    .filter((item) => item.has_crop)
+    .slice()
+    .sort((a, b) => {
+      const kindOrder = Number(b.kind === preferredKind) - Number(a.kind === preferredKind);
+      if (kindOrder !== 0) return kindOrder;
+      const at = a.created_at ? Date.parse(a.created_at) : 0;
+      const bt = b.created_at ? Date.parse(b.created_at) : 0;
+      return bt - at;
+    })
+    .map((item) => apiClient.entities.galleryCropUrl(item.entity_id, item.id));
+
+  const thumbnailSources = entityDetail
+    ? [
+        entityDetail.recent_events?.[0]?.thumbnail_url,
+        entityDetail.thumbnail_path,
+        ...galleryUrls,
+      ]
+    : [];
 
   const labelSource = entityDetail ?? entity;
   const displayName = labelSource ? getEntityDisplayName(labelSource) : 'Unknown entity';
@@ -185,25 +215,13 @@ export function EntityDetail({
               {/* Thumbnail and basic info row */}
               <div className="flex gap-4">
                 {/* Thumbnail */}
-                <div className="w-32 h-32 flex-shrink-0 bg-gray-100 rounded-lg overflow-hidden">
-                  {thumbnailUrl ? (
-                    // eslint-disable-next-line @next/next/no-img-element
-                    <img
-                      src={thumbnailUrl}
-                      alt={displayName}
-                      className="w-full h-full object-cover"
-                    />
-                  ) : (
-                    <div className="w-full h-full flex items-center justify-center bg-gray-200">
-                      {entityDetail.entity_type === 'person' ? (
-                        <User className="w-12 h-12 text-gray-400" />
-                      ) : entityDetail.entity_type === 'vehicle' ? (
-                        <Car className="w-12 h-12 text-gray-400" />
-                      ) : (
-                        <HelpCircle className="w-12 h-12 text-gray-400" />
-                      )}
-                    </div>
-                  )}
+                <div className="w-32 h-32 flex-shrink-0 bg-muted rounded-lg overflow-hidden">
+                  <EntityThumbnail
+                    key={entityDetail.id}
+                    entityType={entityDetail.entity_type}
+                    sources={thumbnailSources}
+                    alt={displayName}
+                  />
                 </div>
 
                 {/* Info */}
@@ -268,7 +286,7 @@ export function EntityDetail({
               <Tabs defaultValue="events" className="flex flex-col flex-1 min-h-0">
                 <TabsList className="flex-shrink-0 w-full grid grid-cols-2">
                   <TabsTrigger value="events">
-                    Events ({entityDetail.occurrence_count})
+                    {linkedEventCount !== null ? `Events (${linkedEventCount})` : 'Events'}
                   </TabsTrigger>
                   <TabsTrigger value="alerts">
                     Alert Rules
@@ -277,6 +295,7 @@ export function EntityDetail({
                 <TabsContent value="events" className="flex-1 min-h-0 overflow-hidden mt-3">
                   <EntityEventList
                     entityId={entityDetail.id}
+                    occurrenceCount={entityDetail.occurrence_count}
                     onEventClick={handleEventClick}
                   />
                 </TabsContent>

@@ -1099,6 +1099,10 @@ class EntityService:
                 if most_recent_event and most_recent_event.thumbnail_path:
                     entity_thumbnails[entity_id] = most_recent_event.thumbnail_path
 
+        from app.services.entity_thumbnail import gallery_thumbnail_urls
+
+        gallery_thumbnails = gallery_thumbnail_urls(db, [(e.id, e.entity_type) for e in entities])
+
         return [
             {
                 "id": e.id,
@@ -1106,6 +1110,7 @@ class EntityService:
                 "name": e.name,
                 "notes": e.notes,
                 "thumbnail_path": e.thumbnail_path or entity_thumbnails.get(e.id),
+                "gallery_thumbnail_url": gallery_thumbnails.get(e.id),
                 "first_seen_at": e.first_seen_at,
                 "last_seen_at": e.last_seen_at,
                 "occurrence_count": e.occurrence_count,

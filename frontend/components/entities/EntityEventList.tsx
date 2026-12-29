@@ -35,7 +35,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
-import { useEntityEvents, useUnlinkEvent } from '@/hooks/useEntities';
+import { useEntityEvents, useUnlinkEvent, ENTITY_EVENTS_PAGE_SIZE } from '@/hooks/useEntities';
 import type { IEvent } from '@/types/event';
 import { parseApiDate } from '@/lib/datetime';
 
@@ -46,6 +46,8 @@ const ROW_HEIGHT = 80; // Estimated row height in pixels
 interface EntityEventListProps {
   /** Entity ID to fetch events for */
   entityId: string;
+  /** Lifetime number of recorded sightings, including expired events */
+  occurrenceCount?: number;
   /** Optional callback when event is clicked - P15-1.3: now passes full event data */
   onEventClick?: (eventId: string, event?: IEvent) => void;
 }
@@ -80,10 +82,10 @@ function convertToIEvent(entityEvent: {
 /**
  * EntityEventList component with virtual scrolling for large lists
  */
-export function EntityEventList({ entityId, onEventClick }: EntityEventListProps) {
+export function EntityEventList({ entityId, occurrenceCount = 0, onEventClick }: EntityEventListProps) {
   const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? '';
   const [page, setPage] = useState(1);
-  const limit = 50; // Max allowed by API, fetch more at once for virtual scrolling
+  const limit = ENTITY_EVENTS_PAGE_SIZE; // Max allowed by API, fetch more at once for virtual scrolling
 
   // P15-1.2: Ref for virtual scroll container
   const parentRef = useRef<HTMLDivElement>(null);
@@ -191,7 +193,9 @@ export function EntityEventList({ entityId, onEventClick }: EntityEventListProps
     return (
       <div className="text-center py-8">
         <p className="text-sm text-muted-foreground">
-          No events linked to this entity.
+          {data && occurrenceCount > 0
+            ? `${occurrenceCount} sighting${occurrenceCount !== 1 ? 's' : ''} recorded. Older events have expired under the retention policy.`
+            : 'No events linked to this entity.'}
         </p>
       </div>
     );

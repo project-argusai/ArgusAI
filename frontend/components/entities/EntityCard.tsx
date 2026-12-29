@@ -23,6 +23,7 @@ import {
 import { entityHasResolvedLabel, getEntityDisplayName } from '@/lib/entity-display-name';
 import { cn } from '@/lib/utils';
 import { EntityAlertModal } from './EntityAlertModal';
+import { EntityThumbnail } from './EntityThumbnail';
 import { EntityEditModal, type EntityEditData } from './EntityEditModal';
 import type { IEntity } from '@/types/entity';
 import { parseApiDate } from '@/lib/datetime';
@@ -82,8 +83,6 @@ export const EntityCard = memo(function EntityCard({
   selectionDisabled = false,
   onEntityUpdated,
 }: EntityCardProps) {
-  const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? '';
-
   // Story P7-4.3: Modal state for EntityAlertModal (AC1)
   const [isAlertModalOpen, setIsAlertModalOpen] = useState(false);
 
@@ -110,13 +109,6 @@ export const EntityCard = memo(function EntityCard({
     }
   };
 
-  // Build full thumbnail URL if path is relative
-  const fullThumbnailUrl = thumbnailUrl
-    ? thumbnailUrl.startsWith('http')
-      ? thumbnailUrl
-      : `${apiUrl}${thumbnailUrl}`
-    : null;
-
   const firstSeenDate = parseApiDate(entity.first_seen_at)!;
   const lastSeenDate = parseApiDate(entity.last_seen_at)!;
   const lastSeenRelative = formatDistanceToNow(lastSeenDate, { addSuffix: true });
@@ -139,7 +131,7 @@ export const EntityCard = memo(function EntityCard({
       onClick={onClick}
     >
       {/* Thumbnail Section */}
-      <div className="relative w-full h-40 bg-gray-100">
+      <div className="relative w-full h-40 bg-muted">
         {/* Story P9-4.5: Selection Checkbox */}
         {selectable && (
           <div
@@ -160,32 +152,12 @@ export const EntityCard = memo(function EntityCard({
             </div>
           </div>
         )}
-        {fullThumbnailUrl ? (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img
-            src={fullThumbnailUrl}
-            alt={`${displayName} thumbnail`}
-            width={320}
-            height={192}
-            loading="lazy"
-            decoding="async"
-            className="w-full h-full object-cover"
-            onError={(e) => {
-              // Hide broken image
-              (e.target as HTMLImageElement).style.display = 'none';
-            }}
-          />
-        ) : (
-          <div className="absolute inset-0 flex items-center justify-center bg-gray-200">
-            {entity.entity_type === 'person' ? (
-              <User className="w-12 h-12 text-gray-400" />
-            ) : entity.entity_type === 'vehicle' ? (
-              <Car className="w-12 h-12 text-gray-400" />
-            ) : (
-              <HelpCircle className="w-12 h-12 text-gray-400" />
-            )}
-          </div>
-        )}
+        <EntityThumbnail
+          entityType={entity.entity_type}
+          sources={[thumbnailUrl, entity.gallery_thumbnail_url]}
+          alt={`${displayName} thumbnail`}
+          card
+        />
 
         {/* Entity Type Badge - positioned in corner */}
         <div className="absolute top-2 right-2">

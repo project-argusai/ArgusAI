@@ -123,6 +123,9 @@ export interface EntityEventsResponse {
   has_more: boolean;
 }
 
+/** Page size used by the entity detail Events tab (max allowed by the API). */
+export const ENTITY_EVENTS_PAGE_SIZE = 50;
+
 /**
  * Hook to fetch paginated events for an entity (Story P9-4.2)
  * @param entityId UUID of the entity
@@ -422,6 +425,12 @@ export function useUploadGalleryPhoto(entityId: string) {
     mutationFn: (file: File) => apiClient.entities.uploadGalleryPhoto(entityId, file),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['entities', entityId, 'gallery'] });
+      // Entity cards carry a fallback gallery thumbnail in the list response.
+      queryClient.invalidateQueries({
+        predicate: (query) =>
+          query.queryKey[0] === 'entities' &&
+          (query.queryKey.length === 1 || typeof query.queryKey[1] !== 'string'),
+      });
     },
   });
 }
@@ -435,6 +444,12 @@ export function useDeleteGalleryItem(entityId: string) {
     mutationFn: (itemId: string) => apiClient.entities.deleteGalleryItem(entityId, itemId),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['entities', entityId, 'gallery'] });
+      // Entity cards carry a fallback gallery thumbnail in the list response.
+      queryClient.invalidateQueries({
+        predicate: (query) =>
+          query.queryKey[0] === 'entities' &&
+          (query.queryKey.length === 1 || typeof query.queryKey[1] !== 'string'),
+      });
     },
   });
 }
@@ -448,6 +463,12 @@ export function useResetEntityGallery(entityId: string) {
     mutationFn: () => apiClient.entities.resetGallery(entityId),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['entities', entityId, 'gallery'] });
+      // Entity cards carry a fallback gallery thumbnail in the list response.
+      queryClient.invalidateQueries({
+        predicate: (query) =>
+          query.queryKey[0] === 'entities' &&
+          (query.queryKey.length === 1 || typeof query.queryKey[1] !== 'string'),
+      });
     },
   });
 }

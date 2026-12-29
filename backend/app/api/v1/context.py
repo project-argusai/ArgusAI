@@ -448,6 +448,10 @@ class EntityResponse(BaseModel):
     name: Optional[str] = Field(default=None, description="User-assigned name")
     notes: Optional[str] = Field(default=None, description="User notes about this entity")
     thumbnail_path: Optional[str] = Field(default=None, description="Path to entity thumbnail")
+    gallery_thumbnail_url: Optional[str] = Field(
+        default=None,
+        description="Reference-gallery crop to show when the event thumbnail is missing or unavailable",
+    )
     first_seen_at: datetime = Field(description="First occurrence timestamp")
     last_seen_at: datetime = Field(description="Most recent occurrence timestamp")
     occurrence_count: int = Field(description="Number of times this entity has been seen")

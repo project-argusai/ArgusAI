@@ -18,6 +18,8 @@ export interface IEntity {
   entity_type: string; // 'person' | 'vehicle' | 'unknown' from API
   name: string | null;
   thumbnail_path: string | null;
+  /** Reference-gallery crop used when the event thumbnail is missing or fails to load. */
+  gallery_thumbnail_url?: string | null;
   first_seen_at: string;
   last_seen_at: string;
   occurrence_count: number;

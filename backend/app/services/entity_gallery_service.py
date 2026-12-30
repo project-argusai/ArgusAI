@@ -5,7 +5,8 @@ Data model
 ----------
 * ``face_embeddings`` / ``vehicle_embeddings``: per-event *observations*.
   Every live event with a usable face or vehicle gets rows here (embedding,
-  box, small crop JPEG). ``entity_id`` stays NULL: an observation is never a
+  box, small crop JPEG). ``entity_id`` is set only on the face that drove a
+  live match; it records that match, and an observation is never a
   reference by itself. Rows go away with their event.
 * ``entity_gallery_items``: confirmed references, owned by the entity. An
   item is created only by an explicit user action: assigning an event to an

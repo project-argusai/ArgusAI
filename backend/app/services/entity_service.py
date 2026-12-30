@@ -363,6 +363,16 @@ def _set_primary_entity(event, entity, *, similarity_score: Optional[float]) -> 
     event.final_entity_is_new = False
 
 
+def _clear_face_observation_entity(db: Session, event_id: str, entity_id: str) -> None:
+    """Drop a face observation's person link after the user removed that person."""
+    from app.models.face_embedding import FaceEmbedding
+
+    db.query(FaceEmbedding).filter(
+        FaceEmbedding.event_id == event_id,
+        FaceEmbedding.entity_id == entity_id,
+    ).update({FaceEmbedding.entity_id: None}, synchronize_session="fetch")
+
+
 def _clear_primary_entity(event) -> None:
     event.final_entity_id = None
     event.final_entity_type = None
@@ -1690,6 +1700,7 @@ class EntityService:
             event_description=event.description if event else None,
         ))
 
+        _clear_face_observation_entity(db, event_id, entity_id)
         if entity_event:
             db.delete(entity_event)
             if entity.occurrence_count > 0:
@@ -1883,6 +1894,8 @@ class EntityService:
                 # Mixed aware/naive datetimes: same fallback as assign_event.
                 entity.last_seen_at = event.timestamp
             entity.updated_at = now
+            if score is not None and entity.entity_type == "person":
+                event.entity_similarity_score = score
             linked.append(entity_id)
             if entity_id not in current:
                 current.append(entity_id)
@@ -2008,6 +2021,7 @@ class EntityService:
 
         # Replace: take every other entity off the event first.
         for old_id in removed_ids:
+            _clear_face_observation_entity(db, event_id, old_id)
             db.add(EntityAdjustment(
                 event_id=event_id,
                 old_entity_id=old_id,
@@ -2245,6 +2259,12 @@ class EntityService:
                 "Gallery items not moved on merge",
                 extra={"event_type": "entity_gallery_merge_failed", "error_type": type(exc).__name__},
             )
+
+        from app.models.face_embedding import FaceEmbedding
+
+        db.query(FaceEmbedding).filter(FaceEmbedding.entity_id == secondary_entity_id).update(
+            {FaceEmbedding.entity_id: primary_entity_id}, synchronize_session="fetch"
+        )
 
         # Delete secondary entity (EntityEvent links already moved)
         db.delete(secondary)

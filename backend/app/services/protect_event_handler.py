@@ -336,12 +336,18 @@ class ProtectEventHandler:
         the time before the event appears. ``run_post_persist_entity_steps``
         bounds each step and never raises.
         """
-        from app.services.event_entity_linking import run_post_persist_entity_steps
+        from app.services.event_entity_linking import (
+            face_similarity_scores,
+            run_post_persist_entity_steps,
+        )
 
+        scores = face_similarity_scores(bundle)
+        extra = {"face_scores": scores} if scores else {}
         await run_post_persist_entity_steps(
             getattr(stored_event, "id", None),
             session_factory=get_db_session,
             object_analysis=getattr(bundle, "object_analysis", None),
+            **extra,
         )
 
     def _dispatch_notifications(self, stored_event: Any) -> None:
@@ -402,6 +408,10 @@ class ProtectEventHandler:
 
             ring_frames = ring_vlm_frames(snapshot_result, camera)
 
+            from app.services.event_entity_linking import face_similarity_scores
+
+            scores = face_similarity_scores(bundle)
+            fallback_scores = {"face_scores": scores} if scores else {}
             service.schedule(
                 RedescribeJob(
                     event_id=getattr(stored_event, "id", None),
@@ -413,6 +423,7 @@ class ProtectEventHandler:
                     custom_prompt=getattr(bundle, "custom_prompt", None),
                     fields_builder=_fields,
                     images_base64=frames_to_base64(ring_frames) if ring_frames else [],
+                    **fallback_scores,
                 )
             )
         except Exception as exc:

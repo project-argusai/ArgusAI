@@ -192,6 +192,8 @@ class RedescribeJob:
     # JPEG). With 2+ entries the call is one multi-image request; otherwise
     # ``image_base64`` alone is sent, exactly as before.
     images_base64: List[str] = field(default_factory=list)
+    # Person entity id -> gallery cosine score, kept if linking is retried.
+    face_scores: Dict[str, float] = field(default_factory=dict)
 
     def vlm_images(self, max_frames: int) -> List[str]:
         images = [i for i in (self.images_base64 or []) if i][: max(1, int(max_frames))]
@@ -376,7 +378,10 @@ class LocalVLMFallbackService:
                         "model": self.config.model,
                     },
                 )
-                await self._rerun_entity_steps(job.event_id)
+                if job.face_scores:
+                    await self._rerun_entity_steps(job.event_id, face_scores=job.face_scores)
+                else:
+                    await self._rerun_entity_steps(job.event_id)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - background work never raises
@@ -602,7 +607,9 @@ class LocalVLMFallbackService:
             db.commit()
             return True
 
-    async def _rerun_entity_steps(self, event_id: str) -> None:
+    async def _rerun_entity_steps(
+        self, event_id: str, *, face_scores: Optional[Dict[str, float]] = None
+    ) -> None:
         """Link newly verified entities, then fire only rules that did not fire yet."""
         from app.services.event_entity_linking import (
             ALERT_RULES_TIMEOUT_S,
@@ -612,7 +619,11 @@ class LocalVLMFallbackService:
 
         sessions = self._sessions()
         try:
-            await asyncio.wait_for(link_stored_matches(event_id, sessions), ENTITY_LINK_TIMEOUT_S)
+            if face_scores:
+                link_step = link_stored_matches(event_id, sessions, similarity_scores=face_scores)
+            else:
+                link_step = link_stored_matches(event_id, sessions)
+            await asyncio.wait_for(link_step, ENTITY_LINK_TIMEOUT_S)
         except Exception as exc:  # noqa: BLE001 - includes TimeoutError
             logger.warning(
                 "Local VLM entity linking failed",

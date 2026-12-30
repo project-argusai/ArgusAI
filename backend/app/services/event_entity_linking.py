@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 from dataclasses import dataclass
 from typing import Any, Callable, ContextManager, Iterable, List, Optional, Sequence
 
@@ -313,12 +314,93 @@ def verify_named_identities(
     return people + vehicles
 
 
+def face_similarity_scores(bundle: Any) -> dict:
+    """Person entity id -> gallery cosine score found before the vision call.
+
+    Only people are included; vehicle links keep their existing stored score.
+    Never raises: an event must still be linked if its scores are unreadable.
+    """
+    scores: dict = {}
+    try:
+        candidates = getattr(bundle, "named_identities", None)
+        if not isinstance(candidates, (list, tuple)):
+            return scores
+        for candidate in candidates:
+            if getattr(candidate, "entity_type", None) != "person":
+                continue
+            entity_id = _text(getattr(candidate, "entity_id", None))
+            score = getattr(candidate, "similarity_score", None)
+            if (
+                entity_id
+                and isinstance(score, (int, float))
+                and not isinstance(score, bool)
+                and math.isfinite(score)
+            ):
+                scores.setdefault(entity_id, float(score))
+    except Exception as exc:  # noqa: BLE001 - scores are metadata only
+        logger.warning(
+            "Could not read face match scores",
+            extra={
+                "event_type": "face_match_scores_failed",
+                "error_type": type(exc).__name__,
+            },
+        )
+        return {}
+    return scores
+
+
+def _link_matched_face_observations(
+    db: Session, event_id: str, object_analysis: Any, created: dict
+) -> None:
+    """Point the face row that drove a match at the linked person.
+
+    Only the face chosen by match_face carries match_entity_id. The row is
+    linked only while the event itself is linked to that person, so a user
+    correction made before the crops were saved is respected.
+    """
+    face_ids = created.get("face") or []
+    if not face_ids:
+        return
+    try:
+        from app.models.face_embedding import FaceEmbedding
+        from app.models.recognized_entity import EntityEvent
+
+        changed = False
+        for row_id, obs in zip(face_ids, getattr(object_analysis, "faces", None) or []):
+            entity_id = _text(getattr(obs, "match_entity_id", None))
+            if not entity_id:
+                continue
+            link = db.query(EntityEvent).filter(
+                EntityEvent.event_id == event_id,
+                EntityEvent.entity_id == entity_id,
+            ).first()
+            if link is None:
+                continue
+            row = db.query(FaceEmbedding).filter(FaceEmbedding.id == row_id).first()
+            if row is not None and row.entity_id is None:
+                row.entity_id = entity_id
+                changed = True
+        if changed:
+            db.commit()
+    except Exception as exc:  # noqa: BLE001 - keep the saved observations
+        db.rollback()
+        logger.warning(
+            "Linking face observation failed",
+            extra={
+                "event_type": "face_observation_link_failed",
+                "event_id": event_id,
+                "error_type": type(exc).__name__,
+            },
+        )
+
+
 async def save_event_observations(
     event_id: str,
     object_analysis: Any,
     session_factory: "SessionFactory",
     *,
     when: Any = None,
+    link_face_matches: bool = False,
 ) -> None:
     """Store the event's face/vehicle crops as unconfirmed observations.
 
@@ -331,6 +413,8 @@ async def save_event_observations(
 
     with session_factory() as db:
         created = get_entity_gallery_service().save_observations(db, event_id, object_analysis, when=when)
+        if link_face_matches:
+            _link_matched_face_observations(db, event_id, object_analysis, created)
     logger.debug(
         "Stored event object observations",
         extra={
@@ -345,7 +429,12 @@ async def save_event_observations(
 SessionFactory = Callable[[], ContextManager[Session]]
 
 
-async def link_stored_matches(event_id: str, session_factory: SessionFactory) -> List[str]:
+async def link_stored_matches(
+    event_id: str,
+    session_factory: SessionFactory,
+    *,
+    similarity_scores: Optional[dict] = None,
+) -> List[str]:
     """Write entity links for the ids already stored on the event."""
     from app.models.event import Event
     from app.services.entity_service import get_entity_service, parse_entity_id_list
@@ -357,6 +446,10 @@ async def link_stored_matches(event_id: str, session_factory: SessionFactory) ->
         ids = parse_entity_id_list(event.matched_entity_ids)
         if not ids:
             return []
+        if similarity_scores:
+            return await get_entity_service().link_matched_entities(
+                db, event_id, ids, similarity_scores=similarity_scores
+            )
         return await get_entity_service().link_matched_entities(db, event_id, ids)
 
 
@@ -375,6 +468,7 @@ async def run_post_persist_entity_steps(
     alert_timeout_s: float = ALERT_RULES_TIMEOUT_S,
     object_analysis: Any = None,
     observation_timeout_s: float = OBSERVATION_SAVE_TIMEOUT_S,
+    face_scores: Optional[dict] = None,
 ) -> None:
     """Link verified entities, then evaluate alert rules, then store crops. Never raises.
 
@@ -387,7 +481,13 @@ async def run_post_persist_entity_steps(
         return
 
     try:
-        await asyncio.wait_for(link_stored_matches(event_id, session_factory), link_timeout_s)
+        if face_scores:
+            link_step = link_stored_matches(
+                event_id, session_factory, similarity_scores=face_scores
+            )
+        else:
+            link_step = link_stored_matches(event_id, session_factory)
+        await asyncio.wait_for(link_step, link_timeout_s)
     except asyncio.TimeoutError:
         logger.warning(
             "Entity linking timed out; event kept without entity links",
@@ -439,10 +539,13 @@ async def run_post_persist_entity_steps(
     if object_analysis is None:
         return
     try:
-        await asyncio.wait_for(
-            save_event_observations(event_id, object_analysis, session_factory),
-            observation_timeout_s,
-        )
+        if face_scores:
+            save_step = save_event_observations(
+                event_id, object_analysis, session_factory, link_face_matches=True
+            )
+        else:
+            save_step = save_event_observations(event_id, object_analysis, session_factory)
+        await asyncio.wait_for(save_step, observation_timeout_s)
     except asyncio.TimeoutError:
         logger.warning(
             "Storing object observations timed out",
